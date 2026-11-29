@@ -47,6 +47,23 @@ def _discover(model, backend):
     return adapter.discover_tensors(LoadResult(value=model, model=model))
 
 
+@pytest.mark.parametrize("backend_name", ["QWEN4_EXP_QSA_TRITON", "OTHER"])
+def test_qsa_topk_indices_follow_the_attention_backend(backend_name, mock_accelerator_backend_cls):
+    model = nn.Module()
+    model.attn_backend = SimpleNamespace(get_name=lambda: backend_name)
+    indices = torch.arange(16, dtype=torch.int32)
+    model.register_buffer("topk_indices_buffer", indices, persistent=False)
+    model.register_buffer("alias", indices[3:7], persistent=False)
+    model.register_buffer("q_scale", torch.ones(1), persistent=False)
+
+    tensors = _discover(model, mock_accelerator_backend_cls(torch_device_type="cpu"))
+
+    expected = {"q_scale"} if backend_name == "QWEN4_EXP_QSA_TRITON" else {
+        "topk_indices_buffer", "alias", "q_scale",
+    }
+    assert tensors.keys() == expected
+
+
 @pytest.mark.parametrize("registered", [False, True])
 @pytest.mark.parametrize("subclass", [False, True])
 def test_counter_and_aliases_stay_local(registered, subclass, mock_accelerator_backend_cls):

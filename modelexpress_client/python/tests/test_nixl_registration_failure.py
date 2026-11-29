@@ -61,6 +61,7 @@ def _ctx():
         worker_rank=0,
         device_id=0,
         tensors={"w": object()},
+        transfer_engine=None,
         nixl_manager=None,
         vmm_arena=None,
         adapter=MagicMock(),

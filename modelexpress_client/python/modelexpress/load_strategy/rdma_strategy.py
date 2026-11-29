@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""RDMA P2P loading strategy: receive weights from an existing source via NIXL."""
+"""Receive weights from an existing source with the configured P2P transport."""
 
 from __future__ import annotations
 
@@ -32,6 +32,7 @@ from ..topology import (
     resolve_policy,
     warn_if_no_domain_match,
 )
+from ..transfer_engine import receive_tensors
 from ..transfer_safety import check_transfer_allowed
 from ..types import TensorDescriptor
 from .base import (
@@ -181,10 +182,14 @@ class RdmaStrategy(LoadStrategy):
 
     def abort(self, result: LoadResult, ctx: LoadContext) -> None:
         """Nothing to undo: prepare() starts no engine state, and rollback()
-        releases the NIXL state the transfer acquired."""
+        releases the registrations the transfer acquired."""
 
     def rollback(self, ctx: LoadContext) -> None:
-        """Clean up NIXL state from a failed RDMA target attempt."""
+        """Release registrations from a failed RDMA target attempt."""
+        if ctx.transfer_engine is not None:
+            ctx.transfer_engine.unregister()
+            ctx.tensors = {}
+            return
         if ctx.nixl_manager is not None:
             if _is_draft_pass(ctx) and ctx.nixl_manager is ctx.shared_nixl_manager:
                 # The agent belongs to the main load, which keeps serving from
@@ -200,7 +205,7 @@ class RdmaStrategy(LoadStrategy):
             return False
         if not super().is_available(ctx):
             return False
-        if not is_nixl_available():
+        if ctx.transfer_engine is None and not is_nixl_available():
             return False
 
         if not ctx.accelerator_backend.supports_rdma_p2p():
@@ -611,6 +616,13 @@ class RdmaStrategy(LoadStrategy):
             )
             return None
         worker = metadata_resp.worker
+        is_transfer_engine = worker.WhichOneof("backend_metadata") == "transfer_engine_session_id"
+        if is_transfer_engine != (ctx.transfer_engine is not None):
+            return None
+        if is_transfer_engine and (
+            not worker.transfer_engine_session_id or worker.worker_rank != ctx.worker_rank
+        ):
+            return None
         has_tensor_descriptors = bool(worker_tensor_descriptors(worker))
         if not has_tensor_descriptors and not worker.worker_grpc_endpoint:
             logger.debug(
@@ -725,7 +737,7 @@ class RdmaStrategy(LoadStrategy):
                 if not ctx.is_reload:
                     result = ctx.adapter.after_rdma_receive(result)
                 return result
-        except StrategyFailed:
+        except (StrategyFailed, StrategyRecoveryError):
             raise
         except Exception as e:
             # The chain clears tracebacks on a mutated StrategyFailed before
@@ -803,6 +815,15 @@ class RdmaStrategy(LoadStrategy):
                 ctx.adapter.prepare_rdma_target_from_manifest(result, adapter_tensors)
             with selection_metrics.time_source_attempt_phase(policy, "register"):
                 register_tensors(result, ctx)
+            session = ctx.transfer_engine
+            if session is not None:
+                if not session.registered_ptrs:
+                    raise StrategyFailed("TransferEngine target registration failed", mutated=True)
+                with selection_metrics.time_source_attempt_phase(policy, "receive"):
+                    receive_tensors(
+                        ctx.tensors, session.engine, source_worker, ctx.global_rank
+                    )
+                return
             if _is_draft_pass(ctx):
                 # Registration refreshes ctx.tensors with newly prepared buffers.
                 source_tensors = self._scope_source_tensors(ctx, source_tensors)

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch.nn as nn
 
 from .. import envs
-from ..adapter import EngineAdapter, StrategyFailed
+from ..adapter import EngineAdapter, StrategyFailed, StrategyRecoveryError
 from ..nixl_transfer import is_nixl_available
 from ..tensor_utils import log_tensor_summary, undiscovered_parameters
 from ..metadata.publish import extend_published_tensors, publish_metadata_and_ready
@@ -251,10 +251,10 @@ def register_tensors(
     *,
     reuse_discovered: bool = False,
 ) -> None:
-    """Collect model tensors and register them with NIXL.
+    """Collect model tensors and register them with the selected transport.
 
-    Failures are logged but do not raise — the worker continues without
-    P2P serving capability.
+    A recoverable registration failure leaves the worker without P2P serving
+    capability. Incomplete cleanup prevents the storage from being reused.
 
     Args:
         reuse_discovered: If True, skip tensor discovery
@@ -284,14 +284,15 @@ def register_tensors(
     if not _metadata_publication_configured(ctx):
         logger.info(
             f"[Worker {ctx.global_rank}] No MX metadata path configured, "
-            "skipping NIXL registration"
+            "skipping weight registration"
         )
         return
-    if not is_nixl_available():
+    session = ctx.transfer_engine
+    if session is None and not is_nixl_available():
         logger.warning(f"[Worker {ctx.global_rank}] NIXL not available, skipping registration")
         return
     if ctx.adapter is None:
-        raise RuntimeError("NIXL registration requires an engine adapter")
+        raise RuntimeError("Weight registration requires an engine adapter")
     if (
         ctx.p2p_role == "draft"
         and ctx.nixl_manager is None
@@ -341,6 +342,12 @@ def register_tensors(
                     for name, tensor in ctx.tensors.items()
                 }
             log_tensor_summary(ctx.tensors, ctx.global_rank, "Registering tensors")
+
+        if session is not None:
+            # Finish checkpoint or dummy-weight CUDA work before peers read or write.
+            ctx.accelerator_backend.synchronize()
+            session.register(ctx.tensors)
+            return
 
         if ctx.nixl_manager is None:
             if ctx.shared_nixl_manager is not None:
@@ -392,7 +399,14 @@ def register_tensors(
                 logger.debug(f"[Worker {ctx.global_rank}] Registering tensors with NIXL...")
                 ctx.nixl_manager.register_tensors(ctx.tensors)
             logger.debug(f"[Worker {ctx.global_rank}] Tensors registered with NIXL")
+    except StrategyRecoveryError:
+        raise
     except Exception as e:
+        if session is not None:
+            logger.warning(
+                "[Worker %s] TransferEngine registration failed: %s", ctx.global_rank, e
+            )
+            return
         if ctx.p2p_role == "draft":
             # Never publish draft descriptors that are not registered; the
             # shared agent itself stays with the main load.
@@ -430,7 +444,10 @@ def register_tensors(
 
 def publish_metadata(ctx: LoadContext) -> None:
     """Publish metadata to the MX server. Failures are logged but do not raise."""
-    if ctx.nixl_manager is None:
+    session = ctx.transfer_engine
+    if session is not None and not session.registered_ptrs:
+        return
+    if session is None and ctx.nixl_manager is None:
         logger.info(
             f"[Worker {ctx.global_rank}] No NIXL manager, skipping metadata publish"
         )
@@ -472,11 +489,12 @@ def publish_metadata(ctx: LoadContext) -> None:
         return
     try:
         publish_metadata_and_ready(
-            ctx.mx_client, ctx.nixl_manager, ctx.tensors,
+            ctx.mx_client, ctx.nixl_manager if session is None else None, ctx.tensors,
             ctx.worker_rank, ctx.device_id, ctx.identity, ctx.worker_id,
             accelerator=ctx.accelerator_backend.name,
             ready_fn=ctx.source_ready_fn,
             accelerator_backend=ctx.accelerator_backend,
+            transfer_engine_session_id=session.session_id if session else None,
         )
     except Exception as e:
         logger.warning(

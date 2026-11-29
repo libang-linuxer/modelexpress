@@ -1749,6 +1749,30 @@ def test_discovery_includes_host_parameters(mock_accelerator_backend_cls):
     assert registered["engram"].data_ptr() == model.engram.data_ptr()
 
 
+def test_ple_discovery_keeps_parallel_group_workspaces_local(mock_accelerator_backend_cls):
+    from vllm.distributed import GroupCoordinator
+
+    adapter = VllmAdapter(_context_config(load_device="cpu"), _model_config())
+    adapter.accelerator_backend = mock_accelerator_backend_cls(torch_device_type="cpu")
+    embedding = nn.Module()
+    embedding.weight = nn.Parameter(torch.ones(4))
+    embedding.quant = SimpleNamespace(scale=torch.ones(1))
+    workspace = torch.zeros(8)
+    peer_buffer = torch.zeros(8)
+    group = object.__new__(GroupCoordinator)
+    communicator = SimpleNamespace(
+        mnnvl_buffer=workspace, mnnvl_peer_buffers=[peer_buffer],
+    )
+    group.device_communicator = SimpleNamespace(ca_comm=communicator)
+    embedding.parallel_group = group
+
+    tensors = adapter.discover_tensors(LoadResult(value=embedding, model=embedding))
+
+    assert {t.data_ptr() for t in tensors.values()} == {
+        embedding.weight.data_ptr(), embedding.quant.scale.data_ptr(),
+    }
+
+
 @pytest.mark.parametrize(
     "class_module,class_name,excluded",
     [

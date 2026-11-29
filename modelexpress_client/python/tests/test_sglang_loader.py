@@ -14,12 +14,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
-from modelexpress import p2p_pb2
+from modelexpress import p2p_pb2, transfer_engine as te
 from modelexpress.engines.sglang.adapter import (
     SglangAdapter,
     build_sglang_load_context,
 )
-from modelexpress.engines.sglang import loader as sglang_loader
 from modelexpress.engines.sglang.loader import MxModelLoader
 from modelexpress.load_strategy.context import LoadResult
 
@@ -1030,11 +1029,11 @@ def test_transfer_engine_pending_warnings_are_periodic(
 
     ticket.drain.side_effect = drain
     with patch(
-        "modelexpress.engines.sglang.loader.time.monotonic", side_effect=lambda: now[0]
-    ), caplog.at_level("WARNING", logger=sglang_loader.logger.name):
-        MxModelLoader._drain_transfer_engine_ticket(ticket, 7, 1024**3)
+        "modelexpress.transfer_engine.time.monotonic", side_effect=lambda: now[0]
+    ), caplog.at_level("WARNING", logger=te.logger.name):
+        te._drain_ticket(ticket, 7, 1024**3)
 
-    warnings = [record for record in caplog.records if record.name == sglang_loader.logger.name]
+    warnings = [record for record in caplog.records if record.name == te.logger.name]
     assert [record.getMessage() for record in warnings] == [
         f"[Worker 7] TransferEngine receive still pending after {elapsed:.1f}s "
         "(batch_bytes=1073741824); retaining registered buffers while draining"
@@ -1137,9 +1136,9 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
         "_publish_transfer_engine_source",
         return_value=True,
     ) as publish, patch.dict(
-        sglang_loader._pending_transfer_engine_receives, clear=True
+        te._pending_transfer_engine_receives, clear=True
     ), patch(
-        "modelexpress.engines.sglang.loader._TRANSFER_ENGINE_BATCH_BYTES", 8
+        "modelexpress.transfer_engine._TRANSFER_ENGINE_BATCH_BYTES", 8
     ):
         if failure in ("submission_exception", "drain_exception", "interrupted"):
             error = KeyboardInterrupt if failure == "interrupted" else RuntimeError
@@ -1149,7 +1148,7 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
                     model_config=_model_config(),
                     device_config=_device_config(),
                 )
-            assert list(sglang_loader._pending_transfer_engine_receives.values()) == [
+            assert list(te._pending_transfer_engine_receives.values()) == [
                 (None if failure == "submission_exception" else failed_ticket,
                  transfer_engine, {"target": target_tensor})
             ]
@@ -1163,7 +1162,7 @@ def test_transfer_engine_receive_failure_waits_for_safe_fallback(failure, monkey
             model_config=_model_config(),
             device_config=_device_config(),
         )
-        assert not sglang_loader._pending_transfer_engine_receives
+        assert not te._pending_transfer_engine_receives
 
     if failure == "validation":
         transfer_engine.submit_scatter_read.assert_not_called()
@@ -1247,7 +1246,6 @@ def test_mx_model_loader_rejects_unknown_transport_in_mx_package():
 
 
 def test_transfer_engine_registers_discovered_tensor_map():
-    loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
     tensor = torch.randn(2, 3)
     empty = torch.empty(0)
     calls = []
@@ -1257,7 +1255,7 @@ def test_transfer_engine_registers_discovered_tensor_map():
             calls.append((addr, size))
             return 0
 
-    weight_info, registered_ptrs = loader._register_transfer_engine_tensors(
+    weight_info, registered_ptrs = te.register_tensors(
         {"weight.__storage": tensor, "empty": empty},
         FakeTransferEngine(),
     )
@@ -1299,12 +1297,11 @@ def test_transfer_engine_registers_discovered_tensor_map():
     ],
 )
 def test_receive_batches_preserve_byte_ranges(ranges, expected):
-    assert list(sglang_loader._iter_receive_batches(iter(ranges), 8)) == expected
+    assert list(te._iter_receive_batches(iter(ranges), 8)) == expected
 
 
 @pytest.mark.parametrize("valid_manifest", [True, False])
 def test_transfer_engine_receive_bounds_batches_and_validates_manifest(valid_manifest):
-    loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
     source_tensors = {
         "a": torch.arange(3, dtype=torch.int16),
         "b": torch.arange(9, dtype=torch.int16) + 10,
@@ -1336,7 +1333,7 @@ def test_transfer_engine_receive_bounds_batches_and_validates_manifest(valid_man
 
         def drain(timeout_ms):
             assert not transfer_engine.unregister_memory.called
-            assert len(sglang_loader._pending_transfer_engine_receives) == 1
+            assert len(te._pending_transfer_engine_receives) == 1
             status = advance(timeout_ms)
             if ticket.drained:
                 for destination, source, size in zip(local, remote, local_sizes):
@@ -1349,18 +1346,18 @@ def test_transfer_engine_receive_bounds_batches_and_validates_manifest(valid_man
     transfer_engine = MagicMock()
     transfer_engine.submit_scatter_read.side_effect = receive
     with patch(
-        "modelexpress.engines.sglang.loader._TRANSFER_ENGINE_BATCH_BYTES",
+        "modelexpress.transfer_engine._TRANSFER_ENGINE_BATCH_BYTES",
         8,
     ):
         if not valid_manifest:
             with pytest.raises(RuntimeError, match="size mismatch"):
-                loader._receive_via_transfer_engine(
-                    targets, transfer_engine, source_worker, SimpleNamespace(global_rank=0)
+                te.receive_tensors(
+                    targets, transfer_engine, source_worker, 0
                 )
             transfer_engine.submit_scatter_read.assert_not_called()
             return
-        loader._receive_via_transfer_engine(
-            targets, transfer_engine, source_worker, SimpleNamespace(global_rank=0)
+        te.receive_tensors(
+            targets, transfer_engine, source_worker, 0
         )
 
     assert transfer_engine.submit_scatter_read.call_count == 4
@@ -1369,7 +1366,6 @@ def test_transfer_engine_receive_bounds_batches_and_validates_manifest(valid_man
 
 
 def test_transfer_engine_receive_uses_discovered_tensor_map():
-    loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
     tensor = torch.randn(2, 3)
     empty = torch.empty(0)
     ctx = SimpleNamespace(global_rank=0)
@@ -1401,11 +1397,11 @@ def test_transfer_engine_receive_uses_discovered_tensor_map():
             transferred["client_len_list"] = client_len_list
             return _transfer_ticket("COMPLETED")
 
-    loader._receive_via_transfer_engine(
+    te.receive_tensors(
         {"weight.__storage": tensor, "empty": empty},
         FakeTransferEngine(),
         source_worker,
-        ctx,
+        ctx.global_rank,
     )
 
     assert transferred == {
@@ -2234,15 +2230,13 @@ def test_sglang_target_discovery_keeps_embed_and_head():
 
 
 def test_transfer_engine_rejects_source_only_runtime_tensor():
-    loader = MxModelLoader(_load_config(modelexpress_transport="transfer_engine"))
     transfer_engine = MagicMock()
     source = p2p_pb2.WorkerMetadata(
         transfer_engine_session_id="source",
         tensors=[p2p_pb2.TensorDescriptor(name="proj.weight_scale_inv_swizzled", size=2048)],
     )
     with pytest.raises(RuntimeError, match="source-only tensors"):
-        loader._receive_via_transfer_engine({}, transfer_engine, source,
-                                            SimpleNamespace(global_rank=0))
+        te.receive_tensors({}, transfer_engine, source, 0)
     transfer_engine.submit_scatter_read.assert_not_called()
 
 

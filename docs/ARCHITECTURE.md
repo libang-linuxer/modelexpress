@@ -711,6 +711,14 @@ The resolved endpoint is retained with the loaded peer for lifecycle tracking.
 
 Thin orchestration layer that delegates to `LoadStrategyChain.run()`. Builds a `LoadContext` from vLLM config, initializes the model, runs the strategy chain, and updates global registries.
 
+With `--model-loader-extra-config '{"transport":"transfer_engine"}'`, each main-model
+worker keeps its Mooncake weight-transfer session in its `LoadContext`. The MX server
+stores its `transfer_engine_session_id` and tensor descriptors. The source identity includes the
+transport so replicas select peers with the same backend and shard rank. The vLLM
+adapter prepares the processed weight layout, then the shared Mooncake code registers
+the tensors and drains each read before advancing to the next batch. A speculative
+draft uses the storage strategies in this mode.
+
 After successful RDMA receive and target-local finalization, the vLLM adapter
 synchronizes the accelerator and clears unused allocator cache before subsequent
 initialization. Live model tensors remain allocated.
@@ -1159,6 +1167,8 @@ The solution: both source and target run `process_weights_after_loading()` first
 
 The vLLM adapter passes an exclusion predicate to engine-agnostic hidden-tensor discovery, skipping the exact `vllm.models.kimi_k3.nvidia.ops.latent_moe_tail.KimiK3LatentMoETailOp` class. Its GPU peer-pointer arrays, barriers, and multicast workspaces are process-local collective state and must retain the receiver's allocations and contents. Transferring donor collective state can cause CUDA illegal-address errors during receiver warmup. Hidden quantization tensors outside this operator remain eligible for adoption and RDMA transfer.
 
+vLLM embedding layers can also hold a distributed `GroupCoordinator`. The adapter skips that object during hidden-tensor discovery so that each replica owns its collective workspaces and peer mappings. The weight catalog includes the Qwen PLE embedding weights and quantization scales. Qwen sparse attention writes its token selections into `topk_indices_buffer` on each forward pass. The adapter keeps this buffer and its aliases local to each replica.
+
 The SGLang adapter's predicate skips any object whose class is defined under `sglang.srt.distributed`, `sglang.srt.layers.communication`, or `torch.distributed`. Communication workspaces such as `FinalizePushWorkspace` hold direct references to the communicator's push counter and slabs, so excluding the communicator alone is not enough. SGLang layers keep their `GroupCoordinator` as `tp_group`, so without it the scan reaches the custom all-reduce communicator and copies the donor's epoch counters, symmetric slab, and CUDA-graph pointer table. Those tensors match in size across instances, so the transfer succeeds, but the receiver's ranks then disagree on epoch parity and the first push all-reduce deadlocks.
 
 The vLLM adapter identifies FlashInfer MLA attention layers through
@@ -1289,7 +1299,7 @@ Target fails with `Remote access error on mlx5_X:1/IB`. Common causes: source cr
 
 Some models keep parameters in pinned host memory, such as the DeepSeek V4.1 Engram tables.
 
-The vLLM and SGLang adapters discover these parameters (`EngineAdapter.discovers_host_parameters()`). On the NIXL transport they move as NIXL DRAM next to the GPU weights. SGLang's `transfer_engine` transport registers them with Mooncake, which, at the time of writing, detects host memory itself. Host buffers are not collected.
+The vLLM and SGLang adapters discover these parameters (`EngineAdapter.discovers_host_parameters()`). On the NIXL transport they move as NIXL DRAM next to the GPU weights. The shared `transfer_engine` transport registers them with Mooncake, which detects host memory itself. Host buffers are not collected.
 
 A guard in `register_tensors()` keeps a target from serving initial values for parameters that discovery does not collect. It skips NIXL registration when the model has a non-empty parameter that is:
 

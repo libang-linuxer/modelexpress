@@ -3,9 +3,11 @@
 
 """Tests for tensor utilities, metadata publishing, and loading strategies."""
 
+import ctypes
 import logging
 import logging.handlers
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import ANY, MagicMock, patch, call
 
@@ -226,6 +228,147 @@ def _make_load_context(**overrides):
     )
     defaults.update(overrides)
     return LoadContext(**defaults)
+
+
+@pytest.mark.parametrize("completion", ["COMPLETED", "FAILED_DRAINED", "unknown"])
+def test_transfer_engine_seed_and_peer(completion, monkeypatch, mock_accelerator_backend_cls):
+    from modelexpress import transfer_engine
+    from modelexpress.engines.vllm import loader as vllm_loader
+    from modelexpress.metadata import publish
+
+    config = SimpleNamespace(model_loader_extra_config={"transport": "transfer_engine"})
+    vllm_config = SimpleNamespace(load_config=config, speculative_config=None)
+    backend = mock_accelerator_backend_cls(name="cuda", torch_device_type="cpu", rdma_p2p=True)
+    seed_engine, peer_engine = MagicMock(), MagicMock()
+    for engine, port in ((seed_engine, 9001), (peer_engine, 9002)):
+        engine.initialize.return_value = 0
+        engine.get_rpc_port.return_value = port
+        engine.register_memory.return_value = engine.unregister_memory.return_value = 0
+    factory = MagicMock(side_effect=[seed_engine, peer_engine])
+    monkeypatch.setitem(sys.modules, "mooncake.engine", SimpleNamespace(TransferEngine=factory))
+    monkeypatch.setenv("MX_WORKER_HOST", "127.0.0.1")
+    monkeypatch.setenv("MX_SERVER_ADDRESS", "localhost:8001")
+    monkeypatch.setenv("MX_P2P_METADATA", "1")
+    monkeypatch.setattr(publish.PublisherThread, "start", lambda hb: hb._tick())
+    for module, names in (
+        (publish, ("_central_manifests", "_heartbeat_threads")),
+        (vllm_loader, ("_tensor_registry", "_loader_registry", "_nixl_managers")),
+        (transfer_engine, ("_pending_transfer_engine_receives",)),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, {})
+    monkeypatch.setattr(vllm_loader, "initialize_model", lambda **_: nn.Linear(3, 2, bias=False))
+
+    class Adapter(_FakeAdapter):
+        def discover_tensors(self, result):
+            return dict(result.model.named_parameters())
+
+        def load_via_native(self, result):
+            with torch.no_grad():
+                result.model.weight.fill_(len(storage_loads) + 1)
+            storage_loads.append(result.model)
+            return result
+
+    storage_loads = []
+    contexts = [
+        _make_load_context(adapter=Adapter(), accelerator_backend=backend, worker_id=worker)
+        for worker in ("seed", "peer")
+    ]
+    seed, peer = contexts
+    monkeypatch.setattr(vllm_loader, "build_vllm_load_context", MagicMock(side_effect=contexts))
+    seed.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse()
+    seed.mx_client.publish_metadata.return_value = "source"
+    loader = vllm_loader.MxModelLoader(config)
+    assert loader.load_config.model_loader_extra_config == {}
+    assert config.model_loader_extra_config == {"transport": "transfer_engine"}
+    model = loader.load_model(vllm_config, seed.model_config)
+    identity, worker, _ = seed.mx_client.publish_metadata.call_args.args
+    assert identity.extra_parameters["transport"] == "transfer_engine"
+    assert worker.WhichOneof("backend_metadata") == "transfer_engine_session_id"
+    assert worker.transfer_engine_session_id == "127.0.0.1:9001"
+    assert [t.name for t in worker.tensor_source.tensors] == ["weight"]
+
+    peer.mx_client.list_sources.return_value = p2p_pb2.ListSourcesResponse(instances=[
+        _make_instance_ref(worker_id="wrong-rank", worker_rank=1),
+        _make_instance_ref(worker_id="seed"),
+    ])
+    peer.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(found=True, worker=worker)
+
+    def read(session, local, lengths, remote, *_):
+        assert session == worker.transfer_engine_session_id
+        if completion == "unknown":
+            raise RuntimeError("lost completion ticket")
+        for dst, src, size in zip(local, remote, lengths):
+            ctypes.memmove(dst, src, size)
+        return SimpleNamespace(drained=True, status=SimpleNamespace(name=completion))
+
+    peer_engine.submit_scatter_read.side_effect = read
+    loader = vllm_loader.MxModelLoader(config)
+    if completion == "unknown":
+        with pytest.raises(StrategyRecoveryError, match="unknown completion"):
+            loader.load_model(vllm_config, peer.model_config)
+        peer_engine.unregister_memory.assert_not_called()
+        peer.mx_client.publish_metadata.assert_not_called()
+        assert storage_loads == [model]
+        return
+
+    received = loader.load_model(vllm_config, peer.model_config)
+    peer_engine.submit_scatter_read.assert_called_once()
+    assert peer.mx_client.get_metadata.call_args.kwargs["worker_id"] == "seed"
+    published = peer.mx_client.publish_metadata.call_args.args[1]
+    assert published.transfer_engine_session_id == "127.0.0.1:9002"
+    if completion == "COMPLETED":
+        torch.testing.assert_close(received.weight, model.weight)
+        assert storage_loads == [model]
+    else:
+        peer_engine.unregister_memory.assert_called_once()
+        assert storage_loads == [model, received]
+    loader.on_sleep(1)
+    assert not peer.transfer_engine.registered_ptrs
+    loader.on_wake_up(["weights"])
+    assert peer.transfer_engine.registered_ptrs == {received.weight.data_ptr()}
+
+
+def test_transfer_engine_draft_skips_peer_and_leaves_main_session_alone(monkeypatch):
+    from modelexpress.engines.vllm import loader as vllm_loader
+
+    draft = _model_config(runner_type="draft")
+    config = SimpleNamespace(model_loader_extra_config={"transport": "transfer_engine"})
+    vllm_config = SimpleNamespace(speculative_config=SimpleNamespace(target_model_config=_model_config()))
+    ctx = _make_load_context(model_config=draft)
+    factory = MagicMock()
+    monkeypatch.setattr(vllm_loader, "TransferEngineSession", factory)
+    monkeypatch.setattr(vllm_loader, "build_vllm_load_context", lambda *_: ctx)
+    loader = vllm_loader.MxModelLoader(config)
+    monkeypatch.setattr(loader, "_load_model", lambda *_: nn.Module())
+    loader.load_model(vllm_config, draft)
+    assert not ctx.p2p_enabled
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize("session,metadata", [
+    (True, {"nixl_metadata": b"agent"}),
+    (False, {"transfer_engine_session_id": "host:9000"}),
+    (True, {"transfer_engine_session_id": ""}),
+    (True, {"transfer_engine_session_id": "host:9000", "worker_rank": 1}),
+])
+def test_weight_transport_rejects_incompatible_manifest(session, metadata):
+    from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
+
+    ctx = _make_load_context(transfer_engine=MagicMock() if session else None)
+    worker = p2p_pb2.WorkerMetadata(
+        tensors=[p2p_pb2.TensorDescriptor(name="weight", size=4)], **metadata
+    )
+    ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(found=True, worker=worker)
+    strategy = RdmaStrategy()
+    assert strategy._fetch_worker_metadata(ctx, "source", "seed") is None
+
+
+def test_unknown_vllm_weight_transport_fails_at_configuration():
+    from modelexpress.engines.vllm.loader import MxModelLoader
+
+    with pytest.raises(ValueError, match="expected nixl or transfer_engine"):
+        MxModelLoader(SimpleNamespace(model_loader_extra_config={"transport": "unknown"}))
 
 
 def test_initial_load_uses_inference_chain_by_default(monkeypatch):
@@ -474,8 +617,6 @@ class TestAbstractMethodCompleteness:
     def test_load_model_installs_and_schedules_vllm_artifacts(
         self, ready_url, health_gated
     ):
-        from modelexpress.engines.vllm import loader as loader_mod
-
         loader = _make_loader()
         model = MagicMock()
         ctx = _make_load_context(device_id=3)

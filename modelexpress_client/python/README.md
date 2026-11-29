@@ -67,6 +67,11 @@ vllm serve deepseek-ai/DeepSeek-V4-Pro \
 Starting the vLLM engine with the `modelexpress` load format on the source worker will load the weights from disk and register/publish the NIXL and tensor metadata to the MX server. The `mx` load format is kept as a backward-compatible alias.
 On the target worker, it retrieves metadata from the MX server and streams weights over RDMA from GPU to GPU. Set `MX_ARTIFACT_TRANSFER=1` to also reuse compatible vLLM JIT caches from a ready source.
 
+For Mooncake main-model weight transfer, install the matching Mooncake package
+(CUDA 13 uses `mooncake-transfer-engine-cuda13>=0.3.14`) and add
+`--model-loader-extra-config '{"transport":"transfer_engine"}'` to both replicas.
+Each worker publishes its weight session through the configured MX server.
+
 ## Quick Start with SGLang
 
 SGLang integrates through its `remote_instance` loader with the `modelexpress`

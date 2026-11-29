@@ -56,6 +56,7 @@ def _ctx(manager):
         worker_id="target-0",
         is_reload=False,
         require_exact_tensor_catalog=False,
+        transfer_engine=None,
         nixl_manager=manager,
         accelerator_backend=SimpleNamespace(name="cuda", synchronize=MagicMock()),
         adapter=adapter,

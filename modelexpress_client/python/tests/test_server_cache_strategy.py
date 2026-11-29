@@ -594,26 +594,12 @@ class TestLegacySnapshotCompatibility:
 
 class TestChainOrder:
     def test_sits_between_rdma_and_local_strategies(self):
-        import inspect
-
         from modelexpress.load_strategy import LoadStrategyChain
 
-        source = inspect.getsource(LoadStrategyChain.run)
-        order = [
-            name
-            for name in (
-                "RdmaStrategy()",
-                "ServerCacheStrategy()",
-                "InstantTensorStrategy()",
-                "DefaultStrategy()",
-            )
-            if name in source
+        with patch("modelexpress.load_strategy.execute_load_strategies") as execute:
+            LoadStrategyChain.run(MagicMock(), SimpleNamespace(transfer_engine=None))
+        order = [type(strategy).__name__ for strategy in execute.call_args.args[2]]
+        expected = [
+            "RdmaStrategy", "ServerCacheStrategy", "InstantTensorStrategy", "DefaultStrategy"
         ]
-        assert order == [
-            "RdmaStrategy()",
-            "ServerCacheStrategy()",
-            "InstantTensorStrategy()",
-            "DefaultStrategy()",
-        ]
-        assert source.index("RdmaStrategy()") < source.index("ServerCacheStrategy()")
-        assert source.index("ServerCacheStrategy()") < source.index("InstantTensorStrategy()")
+        assert [name for name in order if name in expected] == expected

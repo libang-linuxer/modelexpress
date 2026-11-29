@@ -86,7 +86,7 @@ def build_tensor_protos(
 
 def publish_metadata_and_ready(
     mx_client: MxClient,
-    nixl_manager: "NixlTransferManager",
+    nixl_manager: "NixlTransferManager | None",
     tensors: dict[str, torch.Tensor],
     worker_rank: int,
     device_id: int,
@@ -96,6 +96,7 @@ def publish_metadata_and_ready(
     ready_fn: Callable[[], bool] | None = None,
     *,
     accelerator_backend: AcceleratorBackend | None = None,
+    transfer_engine_session_id: str | None = None,
 ) -> None:
     """Prepare tensor metadata publication and start the publisher thread.
 
@@ -126,7 +127,9 @@ def publish_metadata_and_ready(
         wait_for_domain(transfer_domain) if transfer_domain else local_topology()
     )
 
-    if _is_p2p_metadata_enabled(mx_client):
+    # The worker gRPC manifest describes a NIXL listener. Mooncake publishes
+    # its session and descriptors together through the MX server.
+    if transfer_engine_session_id is None and _is_p2p_metadata_enabled(mx_client):
         from .worker_server import WorkerGrpcServer
 
         if nixl_manager._listen_port is None:
@@ -208,7 +211,8 @@ def publish_metadata_and_ready(
             # WorkerRecord -> WorkerMetadata round-trip.
             worker = p2p_pb2.WorkerMetadata(
                 worker_rank=worker_rank,
-                nixl_metadata=nixl_manager.nixl_metadata,
+                nixl_metadata=nixl_manager.nixl_metadata if nixl_manager is not None else None,
+                transfer_engine_session_id=transfer_engine_session_id,
                 tensors=protos,
                 tensor_source=tensor_source_metadata(protos),
                 accelerator=accelerator,

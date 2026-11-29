@@ -171,7 +171,7 @@ def _maybe_mock_vllm():
         "vllm.model_executor.model_loader.utils": MagicMock(),
         "vllm.utils": MagicMock(),
         "vllm.utils.torch_utils": MagicMock(),
-        "vllm.distributed": MagicMock(),
+        "vllm.distributed": MagicMock(GroupCoordinator=type("GroupCoordinator", (), {})),
         "vllm.distributed.weight_transfer": MagicMock(),
         "vllm.distributed.weight_transfer.base": MagicMock(),
         "vllm.distributed.weight_transfer.factory": MagicMock(),

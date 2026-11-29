@@ -10,6 +10,7 @@ from modelexpress.engines.sglang.runtime_state import (
     finalize_runtime_state,
     prepare_runtime_tensors,
 )
+from modelexpress.transfer_engine import receive_tensors
 from modelexpress.types import ManifestMismatchError, TensorDescriptor
 
 
@@ -253,7 +254,7 @@ def test_transfer_engine_published_manifest_receives_and_finalizes_mxfp8(monkeyp
 
     transfer_engine = Mock()
     transfer_engine.submit_scatter_read.side_effect = copy_tensors
-    loader._receive_via_transfer_engine(targets, transfer_engine, worker, ctx)
+    receive_tensors(targets, transfer_engine, worker, ctx.global_rank)
     finalize_runtime_state(receiver)
     assert receiver.proj.block_fp8_mxfp8_ready
     for name, tensor in tensors.items():

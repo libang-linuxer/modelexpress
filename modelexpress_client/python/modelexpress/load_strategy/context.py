@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from ..adapter import EngineAdapter
     from ..nixl_transfer import NixlTransferManager
+    from ..transfer_engine import TransferEngineSession
     from ..vmm import VmmArena
 
     EngineModelConfig: TypeAlias = VllmModelConfig | SglangModelConfig
@@ -135,3 +136,4 @@ class LoadContext:
     # Reload only: refuse a peer catalog that does not name every target
     # tensor before any write, instead of warning and refilling a subset.
     require_exact_tensor_catalog: bool = False
+    transfer_engine: TransferEngineSession | None = None

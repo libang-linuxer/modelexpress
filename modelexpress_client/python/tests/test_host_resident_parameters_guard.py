@@ -35,6 +35,7 @@ def _ctx(backend, *, discovers_host_parameters=False):
         worker_rank=0,
         device_id=0,
         tensors={},
+        transfer_engine=None,
         nixl_manager=None,
         vmm_arena=None,
         adapter=adapter,

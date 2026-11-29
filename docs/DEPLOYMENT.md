@@ -754,7 +754,28 @@ For RL cold start and active refit, see the [RL Dynamo deployment guide](../exam
 
 ## P2P GPU Weight Transfers
 
-ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
+ModelExpress supports GPU-to-GPU model weight transfers between inference instances. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively and run the priority chain P2P RDMA -> server cache -> InstantTensor -> ModelStreamer -> GDS -> native loader. Install the ModelExpress Python package on both replicas. NIXL is the default weight transport. For SGLang configuration, see [SGLang Clients](#sglang-clients).
+
+To transfer vLLM main-model weights with Mooncake, install a Mooncake package with
+`submit_scatter_read` on each replica (for CUDA 13, `mooncake-transfer-engine-cuda13>=0.3.14`).
+Use the `INFERENCE` strategy chain and `MX_METADATA_BACKEND=server` (both defaults).
+Point both replicas at the same MX metadata server and run the same command on each.
+
+```bash
+export MX_SERVER_ADDRESS=modelexpress-server:8001
+vllm serve "$MODEL" --load-format modelexpress \
+    --model-loader-extra-config '{"transport":"transfer_engine"}'
+```
+
+Each worker advertises its own session using `MX_WORKER_HOST` or its detected
+address. `MOONCAKE_PROTOCOL` defaults to `rdma`. The first replica loads from
+storage. After its main-model ranks publish, a matching replica logs
+`TransferEngine read complete` with the source session and byte count.
+
+For the Qwen3.8-Flash-Next-FP8 main model on vLLM 0.30.0, use
+`--engram-config '{"cpu_offload":false}'` to keep PLE embeddings on the GPUs.
+Its QSA attention implementation uses a BF16 main KV cache with
+`--dtype bfloat16 --kv-cache-dtype auto`. The checkpoint supplies FP8 weights.
 
 ### Cross-Vendor (CUDA/XPU) Compatibility
 

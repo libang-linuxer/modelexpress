@@ -9,10 +9,8 @@ from unittest.mock import Mock, call
 import pytest
 import torch
 from modelexpress import p2p_pb2
-from modelexpress.engines.sglang.loader import (
-    MxModelLoader,
-    _coalesce_cuda_memory_regions,
-)
+from modelexpress.engines.sglang.loader import MxModelLoader
+from modelexpress.transfer_engine import _coalesce_cuda_memory_regions, register_tensors
 
 
 def _segment(address, *blocks, expandable=False):
@@ -60,9 +58,8 @@ def test_registration_merges_blocks_and_preserves_tensor_metadata(snapshot):
         "empty": _tensor(0, 0),
     }
     engine = Mock(register_memory=Mock(return_value=0))
-    loader = MxModelLoader(SimpleNamespace())
 
-    weight_info, registered_ptrs = loader._register_transfer_engine_tensors(
+    weight_info, registered_ptrs = register_tensors(
         tensors, engine
     )
 
@@ -161,9 +158,8 @@ def test_malformed_snapshot_keeps_individual_registration(snapshot, invalid_segm
         invalid_segment,
     ]
     engine = Mock(register_memory=Mock(return_value=0))
-    loader = MxModelLoader(SimpleNamespace())
 
-    weight_info, registered_ptrs = loader._register_transfer_engine_tensors(
+    weight_info, registered_ptrs = register_tensors(
         {"weight": _tensor(1056, 32), "buffer": _tensor(1152, 64)},
         engine,
     )
@@ -175,9 +171,8 @@ def test_malformed_snapshot_keeps_individual_registration(snapshot, invalid_segm
 
 def test_non_cuda_tensors_skip_snapshot_and_deduplicate_full_ranges(snapshot):
     engine = Mock(register_memory=Mock(return_value=0))
-    loader = MxModelLoader(SimpleNamespace())
 
-    _, registered_ptrs = loader._register_transfer_engine_tensors(
+    _, registered_ptrs = register_tensors(
         {
             "short": _tensor(1024, 16, cuda=False),
             "long": _tensor(1024, 32, cuda=False),
@@ -196,9 +191,8 @@ def test_non_cuda_tensors_skip_snapshot_and_deduplicate_full_ranges(snapshot):
 
 def test_empty_tensors_need_no_registration(snapshot):
     engine = Mock()
-    loader = MxModelLoader(SimpleNamespace())
 
-    weight_info, registered_ptrs = loader._register_transfer_engine_tensors(
+    weight_info, registered_ptrs = register_tensors(
         {
             "empty": _tensor(0, 0),
         },
@@ -236,10 +230,9 @@ def test_registration_retries_tensor_ranges_after_rollback(
     engine = Mock()
     engine.register_memory.side_effect = [0, failure, 0, 0, 0]
     engine.unregister_memory.return_value = 0
-    loader = MxModelLoader(SimpleNamespace())
 
-    with caplog.at_level("INFO", logger="modelexpress.engines.sglang.loader"):
-        weight_info, registered_ptrs = loader._register_transfer_engine_tensors(
+    with caplog.at_level("INFO", logger="modelexpress.transfer_engine"):
+        weight_info, registered_ptrs = register_tensors(
             tensor_views, engine
         )
 
@@ -265,7 +258,7 @@ def test_failed_tensor_retry_unregisters_only_successful_bases(tensor_views, cap
     engine.unregister_memory.return_value = 0
 
     with pytest.raises(RuntimeError, match="error=-2"):
-        MxModelLoader(SimpleNamespace())._register_transfer_engine_tensors(
+        register_tensors(
             tensor_views, engine
         )
 
@@ -289,7 +282,7 @@ def test_incomplete_rollback_skips_tensor_retry(tensor_views, cleanup_failure, c
     tensors = {**tensor_views, "external": _tensor(4096, 64)}
 
     with pytest.raises(RuntimeError, match="error=-2"):
-        MxModelLoader(SimpleNamespace())._register_transfer_engine_tensors(
+        register_tensors(
             tensors, engine
         )
 
@@ -318,7 +311,7 @@ def test_unchanged_ranges_get_one_original_attempt(snapshot, caplog, cuda):
     engine.unregister_memory.return_value = 0
 
     with pytest.raises(RuntimeError, match="error=-1"):
-        MxModelLoader(SimpleNamespace())._register_transfer_engine_tensors(
+        register_tensors(
             tensors, engine
         )
 
@@ -337,7 +330,7 @@ def test_adjacent_full_blocks_retry_as_original_ranges(snapshot):
     engine = Mock()
     engine.register_memory.side_effect = [-1, 0, 0]
 
-    MxModelLoader(SimpleNamespace())._register_transfer_engine_tensors(
+    register_tensors(
         {"weight": _tensor(1024, 256), "buffer": _tensor(1280, 256)}, engine
     )
 

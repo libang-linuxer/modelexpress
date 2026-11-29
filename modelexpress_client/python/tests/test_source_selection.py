@@ -238,8 +238,8 @@ def test_rendezvous_hash_removing_source_preserves_relative_order():
 # ---------------------------------------------------------------------------
 
 
-def _rdma_ctx(instances):
-    ctx = MagicMock()
+def _rdma_ctx(instances=()):
+    ctx = MagicMock(transfer_engine=None)
     ctx.global_rank = 0
     ctx.worker_rank = 0
     ctx.worker_id = "target-0"
@@ -796,7 +796,7 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch):
         lambda worker: 1,
     )
 
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.mx_client.get_metadata.side_effect = [
         p2p_pb2.GetMetadataResponse(found=True, worker=worker)
         for worker in workers
@@ -826,7 +826,7 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch):
 def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
     strat = RdmaStrategy()
     worker = p2p_pb2.WorkerMetadata(worker_grpc_endpoint="source:6555")
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
         found=True,
         worker=worker,
@@ -855,7 +855,7 @@ def test_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
             tensors=[p2p_pb2.TensorDescriptor(name="weight")],
         ),
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
         found=True,
         worker=worker,
@@ -889,7 +889,7 @@ def test_load_transfer_failure_reinitializes_and_tries_next_source():
         publishable=False,
         metadata={"retry": True},
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.is_reload = False
     ctx.accelerator_backend.name = ""  # unknown target -> accelerator gate accepts
     ctx.adapter.reinit_for_retry.return_value = retry_result
@@ -923,7 +923,7 @@ def test_load_transfer_failure_supports_identity_preserving_retry(vmm_arena):
     )
     model = MagicMock(name="engine-owned-model-root")
     result = LoadResult(value=model, model=model)
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.vmm_arena = vmm_arena
     ctx.adapter.reinit_for_retry.side_effect = lambda current: current
@@ -940,7 +940,7 @@ def test_load_clean_transfer_failure_tries_next_source_without_reinit():
     strat._load_as_target = MagicMock(
         side_effect=[StrategyFailed("clean failure", mutated=False), "loaded"]
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
 
     assert strat.load(MagicMock(), ctx) == "loaded"
@@ -954,7 +954,7 @@ def test_load_internal_reinit_is_visible_after_later_metadata_miss():
     strat._load_as_target = MagicMock(
         side_effect=StrategyFailed("receive failed", mutated=True)
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.is_reload = False
     original_model = MagicMock(name="original-model")
@@ -986,7 +986,7 @@ def test_load_internal_reinit_then_clean_failure_stays_clean():
             StrategyFailed("clean failure", mutated=False),
         ]
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.is_reload = False
     ctx.adapter.reinit_for_retry.return_value = MagicMock(name="retry-result")
@@ -1024,7 +1024,7 @@ def test_load_reload_retries_next_candidate_without_reinit():
     strat._load_as_target = MagicMock(
         side_effect=[StrategyFailed("receive failed", mutated=True), "loaded"]
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.is_reload = True
     model = MagicMock(name="live-model")
@@ -1042,7 +1042,7 @@ def test_load_reinit_failure_is_unrecoverable():
     strat._load_as_target = MagicMock(
         side_effect=StrategyFailed("receive failed", mutated=True)
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.is_reload = False
     ctx.adapter.reinit_for_retry.side_effect = RuntimeError("reinit failed")
@@ -1060,7 +1060,7 @@ def test_load_cleanup_failure_aborts_before_reinit():
     strat._load_as_target = MagicMock(
         side_effect=StrategyFailed("receive failed", mutated=True)
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     manager = MagicMock()
     manager.shutdown.side_effect = RuntimeError("shutdown failed")
@@ -1188,7 +1188,7 @@ def test_load_records_transfer_retry_metrics(monkeypatch):
     strat._load_as_target = MagicMock(
         side_effect=[StrategyFailed("receive failed", mutated=True), "loaded"]
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.accelerator_backend.name = ""
     ctx.adapter.reinit_for_retry.return_value = MagicMock(name="retry-result")
 
@@ -1449,7 +1449,7 @@ def _phase_series(collector):
 
 def _receiving_ctx():
     """A context whose adapter and NIXL manager accept everything."""
-    ctx = MagicMock(global_rank=0)
+    ctx = _rdma_ctx()
     ctx.is_reload = False
     ctx.accelerator_backend.name = ""  # unknown target -> accelerator gate accepts
     ctx.nixl_manager.receive_from_source.return_value = (0, 0, 0.0)

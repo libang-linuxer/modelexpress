@@ -85,12 +85,18 @@ def _local_runtime_tensors(model: torch.nn.Module) -> list[torch.Tensor]:
     for module in model.modules():
         backend = getattr(module, "attn_backend", None)
         get_name = getattr(backend, "get_name", None)
-        if not callable(get_name) or get_name() != "FLASHINFER_MLA":
+        if not callable(get_name):
             continue
-        impl = getattr(module, "impl", None)
-        counter = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
-        if isinstance(counter, torch.Tensor):
-            tensors.append(counter)
+        name = get_name()
+        if name == "QWEN4_EXP_QSA_TRITON":
+            local = getattr(module, "topk_indices_buffer", None)
+        elif name == "FLASHINFER_MLA":
+            impl = getattr(module, "impl", None)
+            local = getattr(impl, "_multi_ctas_kv_counter_buffer", None)
+        else:
+            continue
+        if isinstance(local, torch.Tensor):
+            tensors.append(local)
     return tensors
 
 
@@ -510,13 +516,19 @@ class VllmAdapter(EngineAdapter):
 
     def discover_tensors(self, result: LoadResult) -> dict[str, torch.Tensor]:
         """Collect transferable tensors while preserving process-local state."""
+        from vllm.distributed import GroupCoordinator
+
         if result.model is None:
             raise RuntimeError("vLLM tensor discovery requires result.model")
         local_tensors = _local_runtime_tensors(result.model)
         local_ids = {id(tensor) for tensor in local_tensors}
 
         def exclude(obj: object) -> bool:
-            return id(obj) in local_ids or self._exclude_hidden_tensor_object(obj)
+            return (
+                id(obj) in local_ids
+                or isinstance(obj, GroupCoordinator)
+                or self._exclude_hidden_tensor_object(obj)
+            )
 
         adopt_hidden_tensors(
             result.model,
@@ -904,14 +916,15 @@ class VllmAdapter(EngineAdapter):
 
 
 def _native_load_config(load_config):
-    """Keep MX discovery metadata out of native loader options without mutating config."""
+    """Keep ModelExpress options out of the native loaders without mutating config."""
     options = getattr(load_config, "model_loader_extra_config", None)
-    if not isinstance(options, dict) or "modelexpress_artifact_ready_url" not in options:
+    mx_options = {"transport", "modelexpress_artifact_ready_url"}
+    if not isinstance(options, dict) or mx_options.isdisjoint(options):
         return load_config
     native_config = copy.copy(load_config)
-    options = dict(options)
-    options.pop("modelexpress_artifact_ready_url")
-    _set_load_config_extra_config(native_config, options)
+    _set_load_config_extra_config(
+        native_config, {k: v for k, v in options.items() if k not in mx_options}
+    )
     return native_config
 
 
