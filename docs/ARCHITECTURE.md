@@ -717,6 +717,7 @@ NIXL agent, pair of listener ports, tensor catalog and heartbeat. This also
 applies to MTP weights stored in the target checkpoint. Draft identities include
 the draft role, speculative method and checkpoint revision. Each model looks up
 peers with its own identity and uses ordinary model-relative tensor names.
+Both receivers pass the full source catalog to NIXL for tensor matching.
 Each can publish as soon as its load completes. An explicit `MX_ARTIFACT_READY_URL`
 gates both publications on engine health. Cold-start election and compilation
 artifact transfer belong to the target.
