@@ -61,8 +61,53 @@ def _vllm_version() -> str:
         return ""
 
 
+def _is_speculative_draft(vllm_config, model_config) -> bool:
+    """True for the draft pass of a speculative load.
+
+    vLLM gives the draft ModelConfig runner="draft" and the target "generate".
+    Reading runner_type avoids the ngram/custom_class case where the draft
+    config aliases the target's.
+    """
+    if getattr(vllm_config, "speculative_config", None) is None:
+        return False
+    return getattr(model_config, "runner_type", None) == "draft"
+
+
+def speculative_target_config(vllm_config):
+    """Return the target ModelConfig, including from a draft-scoped VllmConfig."""
+    spec = getattr(vllm_config, "speculative_config", None)
+    target = getattr(spec, "target_model_config", None)
+    if target is None:
+        target = getattr(vllm_config, "model_config", None)
+    return None if getattr(target, "runner_type", None) == "draft" else target
+
+
+def draft_uses_main_checkpoint(vllm_config, draft) -> bool:
+    """Whether the draft can inherit the target's storage and identity overrides."""
+    target = speculative_target_config(vllm_config)
+    if target is None:
+        return False
+    target_weights = getattr(target, "model_weights", None) or target.model
+    draft_weights = getattr(draft, "model_weights", None) or draft.model
+    draft_uri = envs.MX_DRAFT_MODEL_URI
+    # Older vLLM MTP configs copy the target's local cache path without model_weights.
+    return (
+        draft_weights in (target.model, target_weights)
+        and getattr(draft, "revision", None) == getattr(target, "revision", None)
+        and (not draft_uri or draft_uri == (envs.MX_MODEL_URI or target_weights))
+    )
+
+
+def _revision_override(vllm_config, model_config) -> str:
+    if _is_speculative_draft(vllm_config, model_config):
+        override = envs.MX_DRAFT_MODEL_REVISION
+        if override or not draft_uses_main_checkpoint(vllm_config, model_config):
+            return override
+    return envs.MX_MODEL_REVISION
+
+
 def build_source_identity(
-    vllm_config, model_config,
+    vllm_config, model_config, *, model_name: str | None = None
 ) -> p2p_pb2.SourceIdentity:
     """Build a SourceIdentity from vLLM config objects."""
     try:
@@ -71,6 +116,25 @@ def build_source_identity(
         mx_version = "0.0.0"
 
     parallel = vllm_config.parallel_config
+    extra = {}
+    if _is_speculative_draft(vllm_config, model_config):
+        spec = vllm_config.speculative_config
+        parallel = getattr(spec, "draft_parallel_config", None) or parallel
+        extra["model_role"] = "draft"
+        if method := getattr(spec, "method", None):
+            extra["speculative_method"] = method
+        weights = envs.MX_DRAFT_MODEL_URI
+        if not weights and draft_uses_main_checkpoint(vllm_config, model_config):
+            weights = envs.MX_MODEL_URI
+        weights = weights or getattr(model_config, "model_weights", None)
+        if weights and weights != model_config.model:
+            extra["draft_weights"] = weights
+    if envs.MX_P2P_COLD_START:
+        for name in (
+            "data_parallel_size", "prefill_context_parallel_size", "decode_context_parallel_size",
+        ):
+            extra[f"vllm_{name}"] = str(getattr(parallel, name, 1) or 1)
+
     tp_size = getattr(parallel, "tensor_parallel_size", 1)
     pp_size = getattr(parallel, "pipeline_parallel_size", 1)
     ep_size = _derive_expert_parallel_size(parallel)
@@ -82,57 +146,27 @@ def build_source_identity(
     return p2p_pb2.SourceIdentity(
         mx_version=mx_version,
         mx_source_type=p2p_pb2.MX_SOURCE_TYPE_WEIGHTS,
-        model_name=model_config.model,
+        model_name=model_name or model_config.model,
         backend_framework=p2p_pb2.BACKEND_FRAMEWORK_VLLM,
         tensor_parallel_size=tp_size,
         pipeline_parallel_size=pp_size,
         expert_parallel_size=ep_size,
         dtype=dtype,
         quantization=quantization,
-        revision=_resolve_model_revision(model_config),
+        revision=(
+            _revision_override(vllm_config, model_config)
+            or getattr(model_config, "revision", None)
+            or ""
+        ),
         # Parameter names and post-processed layouts can change between vLLM
         # releases, so workers on different versions must not share a source.
         backend_framework_version=_vllm_version(),
-        extra_parameters=(
-            {
-                f"vllm_{name}": str(getattr(parallel, name, 1) or 1)
-                for name in (
-                    "data_parallel_size",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                )
-            }
-            if envs.MX_P2P_COLD_START
-            else {}
-        ),
+        extra_parameters=extra,
     )
 
 
-def _resolve_model_revision(model_config) -> str:
-    """Resolve the model revision for content-addressed identity.
-
-    Priority:
-    1. MX_MODEL_REVISION env var (explicit deployer override, useful
-       for local checkpoints or non-HF sources).
-    2. model_config.revision (from vLLM's ModelConfig; typically the
-       HuggingFace commit SHA or branch/tag that was loaded).
-    3. Empty string (unknown revision; handshake relies on the other
-       identity fields only, and decentralized deployments lose the
-       bit-identical guarantee).
-    """
-    override = envs.MX_MODEL_REVISION
-    if override:
-        return override
-    revision = getattr(model_config, "revision", None)
-    return revision or ""
-
-
-def is_pinned_revision(model_config) -> bool:
-    """Whether the identity revision names one checkpoint.
-
-    A deployer override counts as pinned. A vLLM revision must be a full commit
-    hash, since a branch or tag can move under the same name.
-    """
-    if envs.MX_MODEL_REVISION:
-        return True
-    return _COMMIT_HASH.fullmatch(_resolve_model_revision(model_config)) is not None
+def is_pinned_revision(vllm_config, model_config) -> bool:
+    """An explicit revision override or a full vLLM commit hash pins a restore."""
+    return bool(_revision_override(vllm_config, model_config)) or (
+        _COMMIT_HASH.fullmatch(getattr(model_config, "revision", None) or "") is not None
+    )
