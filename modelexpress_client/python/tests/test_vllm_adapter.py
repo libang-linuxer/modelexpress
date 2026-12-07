@@ -1043,7 +1043,7 @@ def _stub_vllm_process_weights_after_loading(monkeypatch, process_fn) -> None:
 def _stub_metadata_client(monkeypatch) -> None:
     monkeypatch.setattr(
         "modelexpress.engines.vllm.adapter.create_metadata_client",
-        lambda worker_rank: object(),
+        lambda worker_rank, port_offset: object(),
     )
 
 
@@ -1730,7 +1730,7 @@ class TestTargetSharedDraftPrefixes:
         )
         adapter = VllmAdapter.__new__(VllmAdapter)
         adapter.vllm_config = SimpleNamespace(
-            speculative_config=object(), parallel_config=config.parallel_config
+            speculative_config=SimpleNamespace(method="mtp"), parallel_config=config.parallel_config
         )
         adapter.model_config = SimpleNamespace(runner_type="draft")
         adapter.accelerator_backend = object()

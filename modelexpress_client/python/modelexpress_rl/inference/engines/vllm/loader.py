@@ -3,8 +3,12 @@
 
 """RL policy for the shared vLLM loader orchestration."""
 
-from modelexpress.engines.vllm.adapter import _is_speculative_draft
+from modelexpress import envs
 from modelexpress.engines.vllm.loader import MxModelLoader
+from modelexpress.engines.vllm.source_identity import (
+    _is_speculative_draft,
+    speculative_target_config,
+)
 from ...load_strategy import RLLoadStrategyChain
 
 
@@ -45,6 +49,9 @@ class RLMxModelLoader(MxModelLoader):
         """Skip the base chain's validation; the RL chain replaces that chain."""
 
     def _run_load_strategy_chain(self, model, ctx):
+        if ctx.p2p_role == "draft":
+            target = speculative_target_config(ctx.adapter.vllm_config)
+            ctx.version_model_name = envs.MX_MODEL_NAME_OVERRIDE or getattr(target, "model", None)
         return RLLoadStrategyChain.run(model, ctx)
 
     def download_model(self, model_config) -> None:
