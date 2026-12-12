@@ -715,14 +715,21 @@ initialization. Live model tensors remain allocated.
 **Speculative model sessions.** The target and draft each own a source identity,
 NIXL agent, pair of listener ports, tensor catalog and heartbeat. This also
 applies to MTP weights stored in the target checkpoint. Draft identities include
-the draft role, speculative method and checkpoint revision. Each model looks up
-peers with its own identity and uses ordinary model-relative tensor names.
+the draft role, speculative method and checkpoint revision. Each identity uses
+the parallel configuration passed to that model's loader, including the
+expert-parallel layout of MTP weights. Each model looks up peers with its own
+identity and uses ordinary model-relative tensor names.
 Both receivers pass the full source catalog to NIXL for tensor matching.
 Each can publish as soon as its load completes. An explicit `MX_ARTIFACT_READY_URL`
 gates both publications on engine health. Cold-start election and compilation
 artifact transfer belong to the target.
 
 For a cold MTP source, ModelStreamer asks the initialized vLLM model for `is_unused_checkpoint_weight`, when available, and selects **complete shard files** before reading them. A RunAI loader that accepts the predicate handles selection itself; otherwise MX uses vLLM's local safetensors filter or a generic checkpoint-index selector. The model-owned hook always takes precedence. For older engines without the hook, MX has a bounded draft-only fallback for the Qwen3.5, Qwen3-Next, DeepSeek MTP, GLM4-MoE MTP and GLM4-MoE-Lite MTP loader classes. Qwen's legacy rule retains `mtp.*`, embedding and head weights; the DeepSeek/GLM paths reuse the installed loader's layer-selection helper with its runtime config. Unsupported classes, missing helpers/configuration or unusable optional index metadata retain full-file loading. Main models without a hook also retain full-file loading. Mixed shards may be read twice. This is not tensor-range filtering; vLLM still performs tensor mapping and `load_weights`. A draft that finds no compatible READY peer uses its own storage strategies. For P2P, Step3.5 keeps its per-layer `shared_head.head` tensors: unlike the base MTP proposer, its proposer does not replace them with the target head.
+
+EAGLE and EAGLE3 draft catalogs include a two-byte `_mx_eagle_ownership`
+tensor. It records whether the checkpoint provided the embedding and LM head,
+in that order. A cold receiver restores both flags before vLLM decides which
+layers to share with the target. The tensor lives only in the transfer catalog.
 
 With `MX_VMM_ARENA=1`, the main model retains its arena. The draft allocates outside it and registers its own tensors through the ordinary NIXL path.
 

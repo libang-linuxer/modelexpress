@@ -28,6 +28,7 @@ from ...metadata.client_factory import create_metadata_client
 from ...metadata.publish import draft_port_offset
 from ...rank_utils import get_global_rank
 from ...tensor_utils import adopt_hidden_tensors, capture_tensor_attrs, collect_module_tensors
+from ...types import ManifestMismatchError
 from .host_quantization import refresh_host_quantization_state
 from .source_identity import (
     _is_speculative_draft,
@@ -56,6 +57,7 @@ _VLLM_POST_RDMA_FINALIZER_NAMES = (
 )
 
 _SAFETENSORS_INDEX_NAME = "model.safetensors.index.json"
+_EAGLE_OWNERSHIP = "_mx_eagle_ownership"
 
 # Registries on compilation_config that vLLM keys by layer name.
 _LAYER_REGISTRY_FIELDS: tuple[str, ...] = (
@@ -584,9 +586,10 @@ class VllmAdapter(EngineAdapter):
             preserve_local=local_tensors,
             include_host_parameters=self.discovers_host_parameters(),
         )
-        if _is_speculative_draft(self.vllm_config, self.model_config) and (
-            getattr(self.vllm_config.speculative_config, "method", None) == "mtp"
-        ):
+        if not _is_speculative_draft(self.vllm_config, self.model_config):
+            return tensors
+        method = getattr(self.vllm_config.speculative_config, "method", None)
+        if method == "mtp":
             prefixes = _target_shared_draft_prefixes(result.model, self.vllm_config)
             if prefixes:
                 tensors = {
@@ -594,6 +597,21 @@ class VllmAdapter(EngineAdapter):
                     for name, tensor in tensors.items()
                     if not name.startswith(prefixes)
                 }
+        elif method in ("eagle", "eagle3"):
+            # vLLM allocates both modules even when the checkpoint omits them.
+            # Only the native loader knows which weights the proposer may share.
+            if _EAGLE_OWNERSHIP in tensors:
+                raise ValueError(f"Reserved transfer tensor name: {_EAGLE_OWNERSHIP}")
+            ownership = torch.tensor(
+                [
+                    getattr(result.model, "has_own_embed_tokens", False),
+                    getattr(result.model, "has_own_lm_head", False),
+                ],
+                dtype=torch.uint8,
+                device=self.target_device,
+            )
+            tensors[_EAGLE_OWNERSHIP] = ownership
+            result.metadata[_EAGLE_OWNERSHIP] = ownership
         return tensors
 
     def begin_streaming_reload(self, result: LoadResult) -> None:
@@ -652,6 +670,13 @@ class VllmAdapter(EngineAdapter):
             result, _VLLM_POST_RDMA_FINALIZER_NAMES
         )
         result = self._refresh_host_quantization_state(result)
+        ownership = result.metadata.pop(_EAGLE_OWNERSHIP, None)
+        if ownership is not None:
+            embed, head = ownership.tolist()
+            if embed not in (0, 1) or head not in (0, 1):
+                raise ManifestMismatchError("Invalid EAGLE weight ownership flags")
+            result.model.has_own_embed_tokens = bool(embed)
+            result.model.has_own_lm_head = bool(head)
         # Release idle post-processing storage after the receive is complete,
         # before later loaders (for example an MTP draft) allocate NCCL buffers.
         # Live tensors, including registered weight storage, stay allocated.

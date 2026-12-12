@@ -115,11 +115,12 @@ def build_source_identity(
     except Exception:
         mx_version = "0.0.0"
 
+    # Use the layout passed to the loader. MTP can keep the target's expert
+    # and data parallelism even when draft_parallel_config omits them.
     parallel = vllm_config.parallel_config
     extra = {}
     if _is_speculative_draft(vllm_config, model_config):
         spec = vllm_config.speculative_config
-        parallel = getattr(spec, "draft_parallel_config", None) or parallel
         extra["model_role"] = "draft"
         if method := getattr(spec, "method", None):
             extra["speculative_method"] = method

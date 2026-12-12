@@ -19,6 +19,7 @@ from modelexpress.load_strategy.model_streamer_strategy import (
 )
 from modelexpress.load_strategy.rdma_strategy import RdmaStrategy
 from modelexpress.metadata.source_id import compute_mx_source_id
+from modelexpress.types import ManifestMismatchError
 
 
 @pytest.fixture
@@ -157,10 +158,12 @@ def test_draft_resolves_storage_and_revision_without_a_main_loader(
 
 def test_draft_identity_uses_effective_uri_and_draft_parallelism(config, monkeypatch):
     spec = config.speculative_config
+    spec.method = "draft_model"
     spec.draft_parallel_config = SimpleNamespace(tensor_parallel_size=2)
     draft = spec.draft_model_config
     # vLLM can also pass a draft-scoped VllmConfig into the loader.
     config.model_config = draft
+    config.parallel_config = spec.draft_parallel_config
     monkeypatch.setenv("MX_MODEL_URI", "s3://shared")
     identity = adapter.build_vllm_load_context(config, draft).identity
     assert identity.tensor_parallel_size == 2
@@ -169,6 +172,24 @@ def test_draft_identity_uses_effective_uri_and_draft_parallelism(config, monkeyp
     assert adapter.build_vllm_load_context(config, draft).identity == identity
     monkeypatch.setenv("MX_DRAFT_MODEL_URI", "s3://different")
     assert adapter.build_vllm_load_context(config, draft).identity != identity
+
+
+@pytest.mark.parametrize("cold_start", [False, True])
+def test_mtp_identity_uses_the_loaded_expert_layout(config, monkeypatch, cold_start):
+    monkeypatch.setenv("MX_P2P_COLD_START", "1" if cold_start else "0")
+    spec = config.speculative_config
+    spec.draft_parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    config.parallel_config.tensor_parallel_size = 2
+    source_ids = set()
+    for enable_ep, dp, expected_ep in [(False, 1, 1), (True, 1, 2), (True, 2, 4)]:
+        config.parallel_config.enable_expert_parallel = enable_ep
+        config.parallel_config.data_parallel_size = dp
+        ctx = adapter.build_vllm_load_context(config, spec.draft_model_config)
+        assert ctx.identity.expert_parallel_size == expected_ep
+        if cold_start:
+            assert ctx.identity.extra_parameters["vllm_data_parallel_size"] == str(dp)
+        source_ids.add(compute_mx_source_id(ctx.identity))
+    assert len(source_ids) == 3
 
 
 def test_draft_peer_miss_loads_its_own_checkpoint(config, monkeypatch):
@@ -259,3 +280,56 @@ def test_separate_draft_discovers_its_own_embedding_and_head(config):
     original_id = compute_mx_source_id(ctx.identity)
     config.speculative_config.method = "eagle"
     assert compute_mx_source_id(ctx.adapter.build_identity()) != original_id
+
+
+@pytest.mark.parametrize("method", ["eagle", "eagle3"])
+@pytest.mark.parametrize("own_embed", [False, True])
+@pytest.mark.parametrize("own_head", [False, True])
+def test_eagle_receive_restores_checkpoint_ownership(config, method, own_embed, own_head):
+    spec = config.speculative_config
+    spec.method = method
+    draft = spec.draft_model_config
+    draft.model = "org/draft"
+    donor = adapter.build_vllm_load_context(config, draft)
+    peer = adapter.build_vllm_load_context(config, draft)
+
+    def make_result(embed, head):
+        model = nn.Module()
+        model.model = nn.Module()
+        # vLLM allocates both modules even when the checkpoint omits them.
+        model.model.embed_tokens = nn.Embedding(3, 2)
+        model.lm_head = nn.Linear(2, 3, bias=False)
+        model.has_own_embed_tokens = embed
+        model.has_own_lm_head = head
+        return LoadResult(model, model)
+
+    source = make_result(own_embed, own_head)
+    target = make_result(not own_embed, not own_head)
+    source_tensors = donor.adapter.discover_tensors(source)
+    target_tensors = peer.adapter.discover_tensors(target)
+    assert source_tensors.keys() == target_tensors.keys()
+    with torch.no_grad():
+        for name, tensor in target_tensors.items():
+            tensor.copy_(source_tensors[name])
+    peer.adapter.after_rdma_receive(target)
+
+    assert target.model.has_own_embed_tokens is own_embed
+    assert target.model.has_own_lm_head is own_head
+    assert set(target.model.state_dict()) == {"model.embed_tokens.weight", "lm_head.weight"}
+    torch.testing.assert_close(target.model.state_dict(), source.model.state_dict())
+
+
+def test_eagle_rejects_invalid_ownership_before_changing_the_model(config):
+    spec = config.speculative_config
+    spec.method = "eagle3"
+    ctx = adapter.build_vllm_load_context(config, spec.draft_model_config)
+    model = nn.Linear(2, 2)
+    model.has_own_embed_tokens = False
+    model.has_own_lm_head = False
+    result = LoadResult(model, model)
+    tensors = ctx.adapter.discover_tensors(result)
+    tensors["_mx_eagle_ownership"].copy_(torch.tensor([1, 2], dtype=torch.uint8))
+    with pytest.raises(ManifestMismatchError, match="ownership flags"):
+        ctx.adapter.after_rdma_receive(result)
+    assert model.has_own_embed_tokens is False
+    assert model.has_own_lm_head is False
