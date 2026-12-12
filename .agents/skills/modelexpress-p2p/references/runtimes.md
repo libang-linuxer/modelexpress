@@ -44,6 +44,11 @@ export MX_SERVER_ADDRESS=<service>:8001
 vllm serve <model> --load-format modelexpress
 ```
 
+For Mooncake RDMA, add `--model-loader-extra-config '{"transport":"transfer_engine"}'`
+on both workers with Mooncake 0.3.14 or newer. Set `MX_WORKER_HOST` to the
+worker's reachable IP. A ModelExpress draft inherits the transport. Verify
+`TransferEngine transfer complete` for each rank and role on the client.
+
 | Starting point | Manifest |
 |---|---|
 | Single node | `examples/p2p_transfer_k8s/client/vllm/vllm-single-node.yaml` |

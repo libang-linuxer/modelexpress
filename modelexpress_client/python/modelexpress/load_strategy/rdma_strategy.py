@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""RDMA P2P loading strategy: receive weights from an existing source via NIXL."""
+"""RDMA P2P loading strategy: receive weights from an existing source via NIXL or TransferEngine."""
 
 from __future__ import annotations
 
@@ -174,7 +174,9 @@ class RdmaStrategy(LoadStrategy):
         releases the NIXL state the transfer acquired."""
 
     def rollback(self, ctx: LoadContext) -> None:
-        """Clean up NIXL state from a failed RDMA target attempt."""
+        """Release transport state from a failed RDMA target attempt."""
+        if ctx.transfer_engine is not None:
+            ctx.transfer_engine.unregister()
         if ctx.nixl_manager is not None:
             ctx.nixl_manager.shutdown()
         ctx.tensors = {}
@@ -185,7 +187,7 @@ class RdmaStrategy(LoadStrategy):
             return False
         if not super().is_available(ctx):
             return False
-        if not is_nixl_available():
+        if ctx.transfer_engine is None and not is_nixl_available():
             return False
 
         if not ctx.accelerator_backend.supports_rdma_p2p():
@@ -536,6 +538,8 @@ class RdmaStrategy(LoadStrategy):
             )
             return None
         worker = metadata_resp.worker
+        if bool(worker.transfer_engine_session_id) != (ctx.transfer_engine is not None):
+            return None
         has_tensor_descriptors = bool(worker_tensor_descriptors(worker))
         if not has_tensor_descriptors and not worker.worker_grpc_endpoint:
             logger.debug(
@@ -657,7 +661,7 @@ class RdmaStrategy(LoadStrategy):
                 if not ctx.is_reload:
                     result = ctx.adapter.after_rdma_receive(result)
                 return result
-        except StrategyFailed:
+        except (StrategyFailed, StrategyRecoveryError):
             raise
         except Exception as e:
             # The chain clears tracebacks on a mutated StrategyFailed before
@@ -714,6 +718,18 @@ class RdmaStrategy(LoadStrategy):
                 ctx.adapter.prepare_rdma_target_from_manifest(result, source_tensors)
             with selection_metrics.time_source_attempt_phase(policy, "register"):
                 register_tensors(result, ctx)
+
+            if ctx.transfer_engine is not None:
+                for descriptor in source_tensors:
+                    local = ctx.tensors.get(descriptor.name)
+                    if local is not None and str(local.dtype) != descriptor.dtype:
+                        raise RuntimeError(
+                            f"Tensor {descriptor.name!r} dtype mismatch: "
+                            f"source={descriptor.dtype}, local={local.dtype}"
+                        )
+                with selection_metrics.time_source_attempt_phase(policy, "receive"):
+                    ctx.transfer_engine.receive(ctx, source_worker)
+                return
 
             # register_tensors() is best-effort: it logs and swallows, leaving
             # ctx.nixl_manager unset when registration failed. Everything below

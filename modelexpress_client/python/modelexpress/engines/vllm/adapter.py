@@ -990,11 +990,11 @@ class VllmAdapter(EngineAdapter):
 def _native_load_config(load_config):
     """Keep MX discovery metadata out of native loader options without mutating config."""
     options = getattr(load_config, "model_loader_extra_config", None)
-    if not isinstance(options, dict) or "modelexpress_artifact_ready_url" not in options:
+    mx_keys = {"modelexpress_artifact_ready_url", "transport"}
+    if not isinstance(options, dict) or mx_keys.isdisjoint(options):
         return load_config
     native_config = copy.copy(load_config)
-    options = dict(options)
-    options.pop("modelexpress_artifact_ready_url")
+    options = {k: v for k, v in options.items() if k not in mx_keys}
     _set_load_config_extra_config(native_config, options)
     return native_config
 

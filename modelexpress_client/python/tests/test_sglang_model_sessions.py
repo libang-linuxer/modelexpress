@@ -14,7 +14,7 @@ import pytest
 import torch
 from torch import nn
 
-from modelexpress import p2p_pb2
+from modelexpress import p2p_pb2, transfer_engine as te
 from modelexpress.engines.sglang import adapter as adapter_mod
 from modelexpress.engines.sglang import loader as loader_mod
 from modelexpress.load_strategy.base import (
@@ -61,9 +61,6 @@ def isolated_sessions(monkeypatch, mock_accelerator_backend_cls):
         (publication, "_worker_servers"),
     ):
         monkeypatch.setattr(module, name, {})
-    monkeypatch.setattr(
-        loader_mod, "_heartbeat_threads", publication._heartbeat_threads
-    )
 
 
 def make_context(
@@ -786,7 +783,7 @@ def test_transfer_engine_loads_complete_unknown_draft_before_binding(
         patch.object(
             ctx.adapter, "before_rdma_receive", side_effect=lambda result: result
         ),
-        patch.object(loader_mod, "PublisherThread") as heartbeat,
+        patch.object(te, "PublisherThread") as heartbeat,
     ):
         loaded = loader._load_model_via_transfer_engine(
             model=target,
@@ -918,7 +915,7 @@ def test_transfer_engine_rejects_catalog_mismatch_before_read(draft, mismatch):
     worker = p2p_pb2.WorkerMetadata(tensors=descriptors)
     engine = MagicMock()
     with pytest.raises(RuntimeError, match="missing tensor|size mismatch|source-only tensors"):
-        loader_mod.MxModelLoader(ctx.load_config)._receive_via_transfer_engine(
+        te.receive(
             tensors, engine, worker, ctx
         )
     engine.submit_scatter_read.assert_not_called()
@@ -948,7 +945,7 @@ def test_transfer_engine_uses_target_names_and_sizes(draft):
         return SimpleNamespace(drained=True, status=SimpleNamespace(name="COMPLETED"))
 
     engine.submit_scatter_read.side_effect = read
-    loader_mod.MxModelLoader(ctx.load_config)._receive_via_transfer_engine(
+    te.receive(
         {"weight": target}, engine, worker, ctx
     )
 

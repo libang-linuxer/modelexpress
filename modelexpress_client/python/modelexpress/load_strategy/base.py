@@ -254,7 +254,7 @@ def register_tensors(
     *,
     reuse_discovered: bool = False,
 ) -> None:
-    """Collect model tensors and register them with NIXL.
+    """Collect model tensors and register them with the selected transport.
 
     Failures are logged but do not raise — the worker continues without
     P2P serving capability.
@@ -287,14 +287,14 @@ def register_tensors(
     if not _metadata_publication_configured(ctx):
         logger.info(
             f"[Worker {ctx.global_rank}] No MX metadata path configured, "
-            "skipping NIXL registration"
+            "skipping tensor registration"
         )
         return
-    if not is_nixl_available():
+    if ctx.transfer_engine is None and not is_nixl_available():
         logger.warning(f"[Worker {ctx.global_rank}] NIXL not available, skipping registration")
         return
     if ctx.adapter is None:
-        raise RuntimeError("NIXL registration requires an engine adapter")
+        raise RuntimeError("Tensor registration requires an engine adapter")
     try:
         if reuse_discovered and ctx.tensors:
             logger.info(
@@ -326,6 +326,12 @@ def register_tensors(
 
             ctx.tensors = ctx.adapter.discover_tensors(result)
             log_tensor_summary(ctx.tensors, ctx.global_rank, "Registering tensors")
+
+        if ctx.transfer_engine is not None:
+            # Complete queued initialization writes before exposing GPU storage.
+            ctx.accelerator_backend.synchronize(ctx.device_id)
+            ctx.transfer_engine.register(ctx.tensors)
+            return
 
         if ctx.nixl_manager is None:
             base_port = envs.MX_METADATA_PORT
@@ -384,8 +390,9 @@ def register_tensors(
                 )
             finally:
                 ctx.nixl_manager = None
+        transport = "TransferEngine" if ctx.transfer_engine is not None else "NIXL"
         logger.warning(
-            f"[Worker {ctx.global_rank}] NIXL registration failed, "
+            f"[Worker {ctx.global_rank}] {transport} registration failed, "
             f"worker will continue without P2P serving: {e}"
         )
 
@@ -397,6 +404,9 @@ def publish_metadata(ctx: LoadContext) -> None:
             f"[Worker {ctx.global_rank}] P2P source-serving disabled for this "
             "load, skipping metadata publish"
         )
+        return
+    if ctx.transfer_engine is not None:
+        ctx.transfer_engine.publish(ctx)
         return
     if ctx.nixl_manager is None:
         logger.info(

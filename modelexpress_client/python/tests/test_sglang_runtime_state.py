@@ -191,7 +191,7 @@ def test_malformed_kv_scale_rejected(scale):
 
 @torch.no_grad()
 def test_transfer_engine_published_manifest_receives_and_finalizes_mxfp8(monkeypatch, encode):
-    from modelexpress import p2p_pb2
+    from modelexpress import p2p_pb2, transfer_engine as te
     from modelexpress.engines.sglang.loader import MxModelLoader
     from modelexpress.metadata.payload import worker_tensor_descriptors
 
@@ -199,7 +199,7 @@ def test_transfer_engine_published_manifest_receives_and_finalizes_mxfp8(monkeyp
     prepare_runtime_tensors(donor, _manifest())
     tensors = dict(donor.named_parameters())
     publisher = Mock()
-    monkeypatch.setattr("modelexpress.engines.sglang.loader.PublisherThread", publisher)
+    monkeypatch.setattr("modelexpress.transfer_engine.PublisherThread", publisher)
     ctx = SimpleNamespace(
         tensors=tensors,
         device_id=0,
@@ -254,7 +254,7 @@ def test_transfer_engine_published_manifest_receives_and_finalizes_mxfp8(monkeyp
 
     transfer_engine = Mock()
     transfer_engine.submit_scatter_read.side_effect = copy_tensors
-    loader._receive_via_transfer_engine(targets, transfer_engine, worker, ctx)
+    te.receive(targets, transfer_engine, worker, ctx)
     finalize_runtime_state(receiver)
     assert receiver.proj.block_fp8_mxfp8_ready
     for name, tensor in tensors.items():

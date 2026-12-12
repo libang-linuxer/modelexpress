@@ -57,6 +57,7 @@ def _ctx(manager):
         is_reload=False,
         require_exact_tensor_catalog=False,
         nixl_manager=manager,
+        transfer_engine=None,
         accelerator_backend=SimpleNamespace(name="cuda", synchronize=MagicMock()),
         adapter=adapter,
         identity=SimpleNamespace(model_name="m"),

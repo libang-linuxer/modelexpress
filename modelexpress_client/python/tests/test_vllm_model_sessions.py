@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -8,10 +10,12 @@ import pytest
 import torch
 from torch import nn
 
+from modelexpress import p2p_pb2, transfer_engine as te
 from modelexpress.engines.vllm import adapter, loader
 from modelexpress.engines.vllm.source_identity import is_pinned_revision
 from modelexpress.load_strategy import base, execute_load_strategies
 from modelexpress.load_strategy.context import LoadResult
+from modelexpress.load_strategy.default_strategy import DefaultStrategy
 from modelexpress.load_strategy.instant_tensor_strategy import InstantTensorStrategy
 from modelexpress.load_strategy.model_streamer_strategy import (
     ModelStreamerStrategy,
@@ -333,3 +337,131 @@ def test_eagle_rejects_invalid_ownership_before_changing_the_model(config):
         ctx.adapter.after_rdma_receive(result)
     assert model.has_own_embed_tokens is False
     assert model.has_own_lm_head is False
+
+
+@pytest.fixture
+def mooncake(monkeypatch):
+    factory = MagicMock()
+    engine = factory.return_value
+    engine.initialize.return_value = 0
+    engine.get_rpc_port.return_value = 1234
+    engine.register_memory.return_value = 0
+    engine.unregister_memory.return_value = 0
+    monkeypatch.setitem(sys.modules, "mooncake.engine", SimpleNamespace(TransferEngine=factory))
+    monkeypatch.setenv("MX_WORKER_HOST", "10.0.0.1")
+    monkeypatch.setattr(te.publication, "_heartbeat_threads", {})
+    monkeypatch.setattr(te.PublisherThread, "start", lambda self: None)
+    return factory
+
+
+def test_transfer_engine_draft_inherits_transport_but_owns_its_registration(config, mooncake):
+    options = {"transport": "transfer_engine", "num_threads": 2}
+    config.load_config.model_loader_extra_config = options
+    main = loader.MxModelLoader(config.load_config)
+    assert main.load_config.model_loader_extra_config == {"num_threads": 2}
+    assert options["transport"] == "transfer_engine"
+    draft = loader.MxModelLoader(SimpleNamespace())
+    mooncake.return_value.get_rpc_port.side_effect = [1234, 1235]
+
+    def load(model, ctx):
+        base.register_tensors(model, ctx)
+        base.publish_metadata(ctx)
+        return model
+
+    with (
+        patch.object(loader, "initialize_model", side_effect=lambda **kw: nn.Linear(2, 2)),
+        patch.object(loader, "run_load_strategy_chain", side_effect=load),
+        patch.object(base, "is_nixl_available", side_effect=AssertionError),
+    ):
+        main.load_model(config, config.model_config)
+        config.load_config.model_loader_extra_config = {}
+        draft.load_model(config, config.speculative_config.draft_model_config)
+        assert mooncake.call_count == 2
+        assert set(te.publication._heartbeat_threads) == {0, (0, "vllm-draft")}
+        for i, instance in enumerate((main, draft)):
+            ctx = instance._ctx
+            assert ctx.identity.extra_parameters["transport"] == "transfer_engine"
+            assert ctx.checkpoint_identity == ctx.identity
+            publisher = te.publication._heartbeat_threads[
+                te.publication.publication_key(0, ctx.publication_namespace)
+            ]
+            publisher._tick()
+            identity, worker, worker_id = ctx.mx_client.publish_metadata.call_args.args
+            assert identity == ctx.identity and worker_id == ctx.worker_id
+            assert worker.transfer_engine_session_id == f"10.0.0.1:{1234 + i}"
+            assert {t.name for t in te.worker_tensor_descriptors(worker)} == {"weight", "bias"}
+        main.on_sleep(1)
+        assert not te.publication._heartbeat_threads
+        assert mooncake.return_value.unregister_memory.call_count == 4
+        main.on_wake_up(None)
+        assert mooncake.return_value.register_memory.call_count == 8
+        assert len(te.publication._heartbeat_threads) == 2
+
+
+@pytest.mark.parametrize("outcome", ["success", "failed", "unknown", "mismatch"])
+def test_transfer_engine_receive_respects_completion(config, mooncake, monkeypatch, outcome):
+    ctx = adapter.build_vllm_load_context(config, config.model_config)
+    ctx.transfer_engine = te.TransferEngineSession()
+    ctx.accelerator_backend.rdma_p2p = True
+    ctx.serve_p2p_source = False
+    model = nn.Linear(2, 1, bias=False)
+    source = torch.full_like(model.weight, 42)
+    worker = p2p_pb2.WorkerMetadata(
+        transfer_engine_session_id="10.0.0.2:3456",
+        tensors=[p2p_pb2.TensorDescriptor(
+            name="weight", addr=source.data_ptr(), size=source.numel() * source.element_size(),
+            dtype="torch.int32" if outcome == "mismatch" else str(source.dtype),
+        )],
+        accelerator=ctx.accelerator_backend.name,
+    )
+    ctx.mx_client.get_metadata.return_value = SimpleNamespace(found=True, worker=worker)
+    ref = p2p_pb2.SourceInstanceRef(worker_rank=0, worker_id="peer", mx_source_id="source")
+
+    def read(session, local, sizes, remote, *_):
+        assert session == worker.transfer_engine_session_id
+        if outcome == "unknown":
+            raise RuntimeError("submission interrupted")
+        ctypes.memmove(local[0], remote[0], sizes[0])
+        status = "COMPLETED" if outcome == "success" else "FAILED"
+        return SimpleNamespace(drained=True, status=SimpleNamespace(name=status))
+
+    mooncake.return_value.submit_scatter_read.side_effect = read
+    monkeypatch.setattr(te, "_pending_receives", {})
+    with (
+        patch.object(RdmaStrategy, "_find_source_instances", return_value=[ref]),
+        patch.object(ctx.adapter, "all_gather_state", side_effect=lambda state: (state,)),
+        patch.object(ctx.adapter, "prepare_rdma_target", side_effect=lambda r: r),
+        patch.object(ctx.adapter, "before_rdma_receive", side_effect=lambda r: r),
+        patch.object(ctx.adapter, "after_rdma_receive", side_effect=lambda r: r) as finalize,
+        patch.object(ctx.adapter, "reinit_for_retry", side_effect=lambda r: r) as reset,
+        patch.object(ctx.adapter, "load_via_native", side_effect=lambda r: r) as native,
+        patch.object(ctx.adapter, "after_native_load"),
+    ):
+        strategies = [RdmaStrategy(), DefaultStrategy()]
+        if outcome == "unknown":
+            with pytest.raises(te.TransferEngineReceiveError):
+                execute_load_strategies(model, ctx, strategies)
+            assert te._pending_receives
+            native.assert_not_called()
+            reset.assert_not_called()
+            mooncake.return_value.unregister_memory.assert_not_called()
+            return
+        loaded = execute_load_strategies(model, ctx, strategies)
+    if outcome == "mismatch":
+        mooncake.return_value.submit_scatter_read.assert_not_called()
+    else:
+        mooncake.return_value.submit_scatter_read.assert_called_once()
+    if outcome == "success":
+        torch.testing.assert_close(loaded.weight, source)
+        native.assert_not_called()
+        finalize.assert_called_once()
+    else:
+        reset.assert_called_once()
+        native.assert_called_once()
+        mooncake.return_value.unregister_memory.assert_called_once()
+
+
+def test_unknown_weight_transport_rejected(config):
+    config.load_config.model_loader_extra_config = {"transport": "typo"}
+    with pytest.raises(ValueError, match="transport"):
+        loader.MxModelLoader(config.load_config)

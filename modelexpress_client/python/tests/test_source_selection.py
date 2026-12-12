@@ -743,7 +743,7 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch, caplog, mism
         "modelexpress.metadata.worker_server.fetch_tensor_manifest",
         fetch_manifest,
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = MagicMock(global_rank=0, transfer_engine=None)
     ctx.mx_client.get_metadata.side_effect = [
         p2p_pb2.GetMetadataResponse(found=True, worker=worker)
         for worker in workers
@@ -783,7 +783,7 @@ def test_load_generation_mismatch_tries_next_candidate(monkeypatch, caplog, mism
 def test_fetch_worker_metadata_fetches_missing_manifest(monkeypatch):
     strat = RdmaStrategy()
     worker = p2p_pb2.WorkerMetadata(worker_grpc_endpoint="source:6555")
-    ctx = MagicMock(global_rank=0)
+    ctx = MagicMock(global_rank=0, transfer_engine=None)
     ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
         found=True,
         worker=worker,
@@ -812,7 +812,7 @@ def test_fetch_worker_metadata_reuses_empty_worker_id_manifest(monkeypatch):
             tensors=[p2p_pb2.TensorDescriptor(name="weight")],
         ),
     )
-    ctx = MagicMock(global_rank=0)
+    ctx = MagicMock(global_rank=0, transfer_engine=None)
     ctx.mx_client.get_metadata.return_value = p2p_pb2.GetMetadataResponse(
         found=True,
         worker=worker,
@@ -1406,7 +1406,7 @@ def _phase_series(collector):
 
 def _receiving_ctx():
     """A context whose adapter and NIXL manager accept everything."""
-    ctx = MagicMock(global_rank=0)
+    ctx = MagicMock(global_rank=0, transfer_engine=None)
     ctx.is_reload = False
     ctx.accelerator_backend.name = ""  # unknown target -> accelerator gate accepts
     ctx.nixl_manager.receive_from_source.return_value = (0, 0, 0.0)

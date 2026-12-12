@@ -717,13 +717,19 @@ On NVIDIA, DeepSeek V4 rebuilds `hc_attn_fn_broadcast` from the received
 vLLM's post-load hook registers it as a buffer during receiver setup.
 
 **Speculative model sessions.** The target and draft each own a source identity,
-NIXL agent, pair of listener ports, tensor catalog and heartbeat. This also
+transport endpoint, tensor catalog and heartbeat. This also
 applies to MTP weights stored in the target checkpoint. Draft identities include
 the draft role, speculative method and checkpoint revision. Each identity uses
 the parallel configuration passed to that model's loader, including the
 expert-parallel layout of MTP weights. Each model looks up peers with its own
 identity and uses ordinary model-relative tensor names.
-Both receivers pass the full source catalog to NIXL for tensor matching.
+By default each receiver uses a NIXL agent with its own pair of listener ports.
+With `transport=transfer_engine`, each model creates a Mooncake RDMA session
+and publishes its session ID and tensor descriptors to the MX server. The
+transport is part of the source identity. The RDMA strategy selects a peer
+for the same rank and checks names, byte counts and dtypes before reading.
+vLLM and SGLang share registration and batched scatter reads. If a failed read
+may still be writing, the worker retains the buffers and stops loading.
 Each can publish as soon as its load completes. An explicit `MX_ARTIFACT_READY_URL`
 gates both publications on engine health. Cold-start election and compilation
 artifact transfer belong to the target.
@@ -825,7 +831,9 @@ storage-view naming used for non-contiguous SGLang parameters.
 The SGLang side does not expose separate source and target modes; transport
 selection and source discovery remain inside the ModelExpress package.
 
-TransferEngine registration uses PyTorch's CUDA allocator snapshot to register
+The shared `transfer_engine.py` module registers memory, validates tensor
+directories, drains Mooncake scatter reads and publishes session metadata.
+It uses PyTorch's CUDA allocator snapshot to register
 each occupied block once and merge adjacent selected blocks within the same
 non-expandable segment. A tensor's complete byte range must fit inside an
 active allocation block, including buffers and storage views with nonzero
@@ -1353,7 +1361,7 @@ Target fails with `Remote access error on mlx5_X:1/IB`. Common causes: source cr
 
 Some models keep parameters in pinned host memory, such as the DeepSeek V4.1 Engram tables.
 
-The vLLM and SGLang adapters discover these parameters (`EngineAdapter.discovers_host_parameters()`). On the NIXL transport they move as NIXL DRAM next to the GPU weights. SGLang's `transfer_engine` transport registers them with Mooncake, which, at the time of writing, detects host memory itself. Host buffers are not collected.
+The vLLM and SGLang adapters discover these parameters (`EngineAdapter.discovers_host_parameters()`). On the NIXL transport they move as NIXL DRAM next to the GPU weights. Both adapters register them with Mooncake when using `transfer_engine`. Mooncake detects host memory itself. Host buffers are not collected.
 
 A guard in `register_tensors()` keeps a target from serving initial values for parameters that discovery does not collect. It skips NIXL registration when the model has a non-empty parameter that is:
 

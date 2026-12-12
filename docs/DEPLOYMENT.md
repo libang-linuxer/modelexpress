@@ -756,6 +756,26 @@ For RL cold start and active refit, see the [RL Dynamo deployment guide](../exam
 
 ModelExpress supports GPU-to-GPU model weight transfers between supported inference instances using NVIDIA NIXL over RDMA. vLLM 0.23.0 and newer recognize `--load-format modelexpress` natively, which runs the fixed priority chain P2P RDMA -> server cache -> InstantTensor -> ModelStreamer -> GDS -> native loader; the ModelExpress Python package must still be installed, and `mx` remains a backward-compatible alias. SGLang uses `remote_instance` with the `modelexpress` backend; see [SGLang Clients](#sglang-clients).
 
+### vLLM with Mooncake TransferEngine
+
+NIXL is the default. To use Mooncake RDMA for weights, install a compatible
+Mooncake build with `submit_scatter_read` on both workers (for example,
+`mooncake-transfer-engine-cuda13==0.3.14` on CUDA 13). Set `MX_SERVER_ADDRESS`
+to the same ModelExpress server and `MX_WORKER_HOST` to each worker's reachable
+IP. Start the seed and client with the same loader configuration.
+
+```bash
+vllm serve "$MODEL" --load-format modelexpress \
+  --model-loader-extra-config '{"transport":"transfer_engine"}'
+```
+
+For speculative decoding, set `draft_load_config.load_format` to
+`modelexpress` in `--speculative-config`. The draft inherits the target's
+transport and opens an independent session. Check the client for
+`TransferEngine transfer complete` on each rank for each model role.
+The loader keeps the usual RDMA peer selection and storage fallback order.
+NIXL compilation artifact transfer is unavailable with this weight transport.
+
 ### Cross-Vendor (CUDA/XPU) Compatibility
 
 ModelExpress supports cross-family weight transfer between `cuda` and `xpu` only for unquantized model weights.

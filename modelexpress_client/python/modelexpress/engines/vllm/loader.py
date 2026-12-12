@@ -12,7 +12,7 @@ attributes created during post-processing (e.g. FP8 scales, MLA projections)
 are auto-promoted to non-persistent buffers via capture_tensor_attrs().
 
 Uses LoadStrategyChain to auto-detect the best loading strategy:
-    1. RDMA (P2P GPU transfer via NIXL) - if a source is already serving
+    1. RDMA (P2P GPU transfer via NIXL or Mooncake TransferEngine) - if a source is already serving
     2. ServerCache (stream weights from ModelExpress Server) - set MODEL_EXPRESS_NO_SHARED_STORAGE=1
     3. InstantTensor (fast local safetensors, direct I/O + GDS) - set MX_INSTANT_TENSOR=0 to disable
     4. ModelStreamer (S3/GCS/Azure/local via runai-model-streamer) - set MX_MODEL_URI
@@ -21,6 +21,7 @@ Uses LoadStrategyChain to auto-detect the best loading strategy:
 
 Usage:
     --load-format modelexpress
+    --load-format modelexpress --model-loader-extra-config '{"transport":"transfer_engine"}'
     --load-format mx  (backward-compatible alias)
 """
 
@@ -156,11 +157,15 @@ class MxModelLoader(BaseModelLoader):
 
     Uses LoadStrategyChain to find the best available loading strategy
     (RDMA P2P, GDS, or default disk loading), then registers tensors
-    with NIXL and publishes metadata so future nodes can discover this
+    and publishes metadata so future nodes can discover this
     one as a source.
     """
 
     def __init__(self, load_config: LoadConfig):
+        options = getattr(load_config, "model_loader_extra_config", None)
+        self._transport = options.get("transport") if isinstance(options, dict) else None
+        if self._transport not in (None, "nixl", "transfer_engine"):
+            raise ValueError(f"Unsupported ModelExpress transport: {self._transport!r}")
         super().__init__(_native_load_config(load_config))
         configure_vllm_logging()
         # Unconditionally, and off the load path: a run that skips P2P and falls
@@ -246,11 +251,15 @@ class MxModelLoader(BaseModelLoader):
 
         ctx = build_vllm_load_context(vllm_config, model_config)
         ctx.is_reload = model is not None
+        transport = self._transport
         if is_speculative_draft:
             # vLLM delivers both sessions' sleep hooks through the main loader.
             main = get_model_loader(ctx.device_id)
             if main is not None:
                 ctx.serve_p2p_source = main._ctx.serve_p2p_source
+                # vLLM can construct a fresh draft LoadConfig without extra options.
+                if transport is None:
+                    transport = main._transport
             elif (
                 getattr(speculative_target_config(vllm_config), "enable_sleep_mode", False) is True
                 or getattr(model_config, "enable_sleep_mode", False) is True
@@ -258,6 +267,12 @@ class MxModelLoader(BaseModelLoader):
                 ctx.serve_p2p_source = False
         else:
             _guard_sleep_without_hooks(self.load_config, model_config, ctx)
+        if ctx.p2p_enabled and transport == "transfer_engine":
+            from ...transfer_engine import TransferEngineSession
+
+            ctx.transfer_engine = TransferEngineSession()
+            ctx.identity.extra_parameters["transport"] = transport
+            ctx.checkpoint_identity.CopyFrom(ctx.identity)
         if ctx.is_reload and self._ctx is not None:
             # Snapshot: a refit rewrites the live identity's revision in place.
             ctx.loaded_identity = p2p_pb2.SourceIdentity()
@@ -278,7 +293,7 @@ class MxModelLoader(BaseModelLoader):
         logger.info(
             f"[Worker {ctx.global_rank}] MxModelLoader starting "
             f"(model={ctx.identity.model_name}, p2p_enabled={ctx.p2p_enabled}, "
-            f"p2p_role={ctx.p2p_role})"
+            f"p2p_role={ctx.p2p_role}, transport={transport or 'nixl'})"
         )
         try:
             model = self._load_model(
@@ -326,7 +341,10 @@ class MxModelLoader(BaseModelLoader):
 
                 release_idle = vmm_hook.pool_release_safe_in_pool_scope()
             with maybe_enter_vmm_arena(ctx, release_idle=release_idle):
-                if ctx.p2p_enabled and ctx.p2p_role == "main":
+                use_artifacts = ctx.p2p_enabled and ctx.p2p_role == "main" and (
+                    ctx.transfer_engine is None or envs.MX_ARTIFACT_BACKEND != "nixl"
+                )
+                if use_artifacts:
                     with metrics.time_load_phase("vllm", model_id, "artifact_install"):
                         install_vllm_cache_artifacts(ctx)
                 with set_default_torch_dtype(model_config.dtype):
@@ -355,7 +373,7 @@ class MxModelLoader(BaseModelLoader):
                     with metrics.time_load_phase("vllm", model_id, "chain"):
                         model = self._run_load_strategy_chain(model, ctx)
 
-                    if ctx.p2p_enabled and ctx.p2p_role == "main":
+                    if use_artifacts:
                         # Scheduling the publish, not completing it: the work is
                         # handed to a background thread, so this phase measures
                         # the handoff and never the upload.
@@ -455,11 +473,13 @@ class MxModelLoader(BaseModelLoader):
         publish_metadata(self._ctx)
 
     def _stop_serving(self) -> None:
-        """Withdraw the publication and release the NIXL agent, if serving."""
+        """Withdraw the publication before releasing registered memory."""
         if self._ctx is None:
             return
 
         unpublish_metadata(self._ctx)
+        if self._ctx.transfer_engine is not None:
+            self._ctx.transfer_engine.unregister()
         if self._ctx.donor_lease is not None:
             self._ctx.donor_lease.stop()
             self._ctx.donor_lease = None

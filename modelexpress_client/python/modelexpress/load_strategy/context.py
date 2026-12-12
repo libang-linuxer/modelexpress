@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
     from ..adapter import EngineAdapter
     from ..nixl_transfer import NixlTransferManager
+    from ..transfer_engine import TransferEngineSession
     from ..vmm import VmmArena
 
     EngineModelConfig: TypeAlias = VllmModelConfig | SglangModelConfig
@@ -103,6 +104,7 @@ class LoadContext:
     # Optional engine gate checked before artifact cache settling.
     artifact_ready_fn: Callable[[], bool] | None = None
     nixl_manager: NixlTransferManager | None = None
+    transfer_engine: TransferEngineSession | None = None
     tensors: dict[str, torch.Tensor] = field(default_factory=dict)
     # When MX_VMM_ARENA=1, maybe_enter_vmm_arena populates this with the
     # active VmmArena. Strategies that register tensors with NIXL can use
