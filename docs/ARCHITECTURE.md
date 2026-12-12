@@ -712,6 +712,10 @@ After successful RDMA receive and target-local finalization, the vLLM adapter
 synchronizes the accelerator and clears unused allocator cache before subsequent
 initialization. Live model tensors remain allocated.
 
+On NVIDIA, DeepSeek V4 rebuilds `hc_attn_fn_broadcast` from the received
+`hc_attn_fn` weights. The adapter keeps this derived tensor local even when
+vLLM's post-load hook registers it as a buffer during receiver setup.
+
 **Speculative model sessions.** The target and draft each own a source identity,
 NIXL agent, pair of listener ports, tensor catalog and heartbeat. This also
 applies to MTP weights stored in the target checkpoint. Draft identities include
