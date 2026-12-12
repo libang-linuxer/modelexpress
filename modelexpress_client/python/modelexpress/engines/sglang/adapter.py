@@ -175,6 +175,12 @@ class SglangAdapter(EngineAdapter):
 
     def before_rdma_receive(self, result: LoadResult) -> LoadResult:
         with capture_tensor_attrs(self.accelerator_backend):
+            # Qwen4-Exp packs the GDN projections at the end of native load_weights.
+            if type(result.model).__name__ == "Qwen4ExpForConditionalGeneration":
+                for module in result.model.modules():
+                    finalize = getattr(module, "finalize_fused_in_proj", None)
+                    if callable(finalize):
+                        finalize()
             result = self._post_load_weights(result)
             return self._process_weights_after_loading(result)
 

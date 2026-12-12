@@ -855,6 +855,11 @@ decision for FlashInfer CuTeDSL/CUTLASS. It allocates the engine-defined scale
 layout without priming floating scales or reshuffling weights. The existing
 manifest carries this decision; no new wire fields or server upgrade are needed.
 
+For Qwen4-Exp, SGLang packs the linear attention input projections during
+native loading. The receiver runs the same `finalize_fused_in_proj` hook
+before registration so the fused buffer and its parameter views match the
+source for both NIXL and TransferEngine.
+
 SGLang requires an exact NIXL tensor catalog. TransferEngine also rejects
 source-only tensors before submitting a read. After transfer, SGLang validates
 MXFP8 eligibility against the received scales before enabling that dispatch,
